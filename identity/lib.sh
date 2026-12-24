@@ -12,7 +12,9 @@ KC_EXEC="${KC_EXEC:-docker compose -f $ROOT/deploy/compose.yaml --env-file $ROOT
 KC_ADMIN_USER="${KC_ADMIN_USER:-admin}"
 KC_ADMIN_PASSWORD_FILE="${KC_ADMIN_PASSWORD_FILE:-/etc/estatepro-demo/secrets/keycloak_admin_password}"
 
-kc() { $KC_EXEC "$@"; }
+# stdin from /dev/null: the admin CLI would otherwise consume the input of the loops
+# that call it (no caller feeds it input).
+kc() { $KC_EXEC "$@" </dev/null; }
 
 kc_login() {
   local pw

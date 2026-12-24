@@ -1,0 +1,30 @@
+# Demo identities: the single list read by identity/manage-users.sh (Keycloak) and, from
+# step 3, by sql/bootstrap.sql (EstatePro memberships). Fictional people only, e-mail under
+# example.com / example.org. No passwords: each row names the secret FILE that holds it on
+# the demo server (/etc/estatepro-demo/secrets/<file>), never the value.
+#
+# kind:
+#   staff      sign-in through the web app
+#   staff-mfa  as staff, and must enrol an authenticator app (EstatePro requires a second
+#              factor for company_owner, office_admin and accountant)
+#   portal     landlord or tenant portal user (portal access comes from an invitation)
+#   seed       nightly reset only: realm role demo-seed, disabled outside a reset, refused
+#              by the web app, the only accounts the seeder client accepts
+#   verify     acceptance checks only: same controls as seed
+# company: guided (presenter's company), evaluator (read-only copy), both
+#
+# email	first	last	secret_file	kind	estatepro_role	company
+presenter@example.com	Demo	Presenter	presenter_password	staff-mfa	company_owner	both
+demo.pm@example.com	Abena	Owusu	demo_pm_password	staff	property_manager	guided
+demo.agent1@example.com	Akosua	Mensah	demo_agent_password	staff	agent	both
+demo.agent2@example.com	Kojo	Darko	demo_agent_password	staff	agent	both
+demo.tech@example.com	Edem	Tetteh	demo_tech_password	staff	maintenance_staff	both
+demo.accounts@example.com	Yaa	Boateng	demo_accountant_password	staff-mfa	accountant	guided
+landlord.one@example.org	Serwaa	Ankrah	seed_landlord1_password	portal	landlord	both
+landlord.two@example.org	Fiifi	Acquah	seed_landlord2_password	portal	landlord	both
+tenant.one@example.org	Dzifa	Kumi	seed_tenant1_password	portal	tenant	both
+tenant.two@example.org	Ekow	Lartey	seed_tenant2_password	portal	tenant	both
+seed.pm@example.com	Seed	PropertyManager	seed_pm_password	seed	property_manager	both
+seed.sales@example.com	Seed	SalesManager	seed_sales_password	seed	sales_manager	both
+seed.cashier@example.com	Seed	Cashier	seed_cashier_password	seed	demo_seed_cashier	both
+verify.evaluator@example.com	Verify	Evaluator	verify_evaluator_password	verify	property_manager	evaluator

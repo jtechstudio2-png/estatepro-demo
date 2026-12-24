@@ -2,7 +2,7 @@
 # Tests the demo realm in a throwaway Keycloak container (no secrets, no network beyond
 # loopback): import, post-import configuration (run twice: idempotent), then the tokens the
 # EstatePro API needs.
-#   1. seeder client, password grant: aud estatepro-api-demo, email, email_verified true
+#   1. seeder client, password grant (demo-seed identity): aud estatepro-api-demo, email, email_verified true
 #   2. browser sign-in enrolling TOTP, then a second sign-in with it: amr ["pwd","otp"]
 #      and auth_time present (owner, office admin and accountant need a second factor)
 # Requires Docker; step 2 also requires Node with Playwright (skipped if absent).
@@ -32,14 +32,15 @@ export KC_EXEC="docker exec $NAME /opt/keycloak/bin/kcadm.sh" KC_ADMIN_PASSWORD=
 bash "$ROOT/identity/configure-realm.sh"
 bash "$ROOT/identity/configure-realm.sh" >/dev/null   # idempotent
 . "$ROOT/identity/lib.sh"; kc_login
-configs="$(kc get authentication/flows/browser-amr/executions -r estatepro-demo | python3 -c "import json,sys;print(sum(1 for e in json.load(sys.stdin) if e.get('authenticationConfig')))")"
-[ "$configs" = 2 ] || fail "expected 2 amr configs on browser-amr, found $configs"
+configs="$(kc get authentication/flows/browser-amr/executions -r estatepro-demo | python3 -c "import json,sys;print(sum(1 for e in json.load(sys.stdin) if e.get('providerId') in ('auth-username-password-form','auth-otp-form') and e.get('authenticationConfig')))")"
+[ "$configs" = 2 ] || fail "expected amr configs on the password and one-time-code steps, found $configs"
 
 new_user() { kc create users -r estatepro-demo -s "username=$1" -s "email=$1" -s firstName=Test -s lastName=User \
   -s emailVerified=true -s enabled=true -s "requiredActions=$2" >/dev/null 2>&1
   kc set-password -r estatepro-demo --username "$1" --new-password "$PW" >/dev/null 2>&1; }
 
 new_user seed.test@example.com '[]'
+kc add-roles -r estatepro-demo --uusername seed.test@example.com --rolename demo-seed   # the seeder client accepts only demo-seed
 token="$(curl -s -d grant_type=password -d client_id=estatepro-seeder -d "client_secret=$SEEDER_SECRET" \
   -d username=seed.test@example.com --data-urlencode "password=$PW" -d scope=openid \
   "http://127.0.0.1:$PORT/realms/estatepro-demo/protocol/openid-connect/token" | python3 -c "import json,sys;print(json.load(sys.stdin).get('access_token',''))")"
