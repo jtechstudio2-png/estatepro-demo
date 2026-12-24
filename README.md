@@ -14,7 +14,7 @@ from an approved, merged release; only configuration differs.
 |---|---|---|
 | 1 | Keycloak realm and post-import configuration | Tested (`tests/test-realm.sh`) |
 | 2 | Identity script (demo accounts, seed accounts, evaluators) | Tested (`tests/test-identity.sh`) |
-| 3 | Bootstrap SQL (operator steps the API does not offer) | To do |
+| 3 | Company bootstrap, memberships, role isolation | Tested (`tests/test-tenancy.sh`) |
 | 4 | Fictional data seed through the EstatePro API | To do |
 | 5 | Docker images, Compose, nginx, egress proxy | To do |
 | 6 | Verification script (acceptance checks) | To do |
@@ -74,7 +74,10 @@ Controls set by `identity/configure-realm.sh`:
 - Evaluator expiry is the user-profile attribute `evaluator_expires_at`, visible to and
   editable by administrators only. Keycloak 26 silently drops attributes its profile does
   not declare, so the script declares it.
-- Keycloak is the only place attendee e-mail addresses are kept (DM-D5).
+- Keycloak is the authoritative record of evaluators (DM-D5). EstatePro links a sign-in to a
+  user by verified e-mail, so each evaluator also has a user row and membership in the demo
+  database (step 3); the nightly reset rebuilds that database from Keycloak's list of
+  evaluators still allowed, so ended evaluators do not survive a reset there.
 
 What decides access in EstatePro itself (company membership and role, the read-only
 evaluator company) is set by the bootstrap SQL in step 3; roles in the roster are checked
@@ -96,18 +99,108 @@ Measured against Keycloak 26.0.7 and the EstatePro web app's session code (main,
    renews the access token through Keycloak shortly before it expires, and signs the user
    out when the refresh is refused (`apps/web/src/server/session.ts`). A revoked user
    therefore loses the web app within one access-token lifetime.
-4. **Expiry is enforced by a job, not by Keycloak.** Keycloak has no built-in account
-   expiry. Between the expiry time and the next `evaluators-expire` run an evaluator can
-   still sign in: run it hourly (step 7), so the worst case is about 1 hour plus 5 minutes.
-   `evaluators-active` already excludes them at the expiry time.
-5. **Immediate cut-off in EstatePro** (without waiting for the token to expire) is a
-   membership change in the EstatePro database: suspending the membership refuses the very
-   next request. Evaluators all share one read-only company, so an individual evaluator
-   cannot be cut off that way; the 5-minute window above applies.
+4. **Expiry needs an enforcement run; Keycloak has no account expiry.** Superseded by
+   step 3: `bin/enforce-access.sh` runs every minute and, besides disabling the Keycloak
+   account, suspends the evaluator's EstatePro membership, which the API refuses on the
+   very next request. See "Evaluator expiry" below for the layers and the remaining window.
+5. **Immediate cut-off in EstatePro** is a membership change in the EstatePro database:
+   suspending the membership refuses the very next request (step 3, tests 4c, 5b, 6o).
+   Each evaluator has an individual membership, so one evaluator can be cut off alone.
 6. **First sign-in of owner and accountant accounts**: enrolling the authenticator gives
    `amr` = `pwd` only; owner screens open after signing in once more (step 1).
 7. **Rotation and password history**: the realm refuses any of the last 3 passwords, so a
    rotation must use a new secret; the script reports a reused one as unchanged.
+
+## Companies, memberships and role isolation (step 3)
+
+`sql/bootstrap.sh` sets up what the EstatePro API does not offer. It reads the same roster
+(`identity/accounts.tsv`) that `identity/manage-users.sh` applies in Keycloak, so a role
+exists in one place only.
+
+| Command | Effect |
+|---|---|
+| `apply` | Provisions both companies with EstatePro's own `provision-company` command if absent (owner: the roster's `company_owner`), then in ONE transaction: company statuses, the two demo roles, users, memberships and office links. Idempotent: a second run prints `no changes`. Any error leaves the database untouched. |
+| `check [EVALUATORS]` | Read-only. Exit 1 with one line per problem: wrong company status, missing, extra or changed membership (role, status, MFA flag), an MFA role held by someone who does not enrol a second factor, an evaluator not allowed by Keycloak, extra permissions on a demo role, any change to a system role. |
+| `seed-memberships active\|suspended` | Opens or closes the reset window in the database. Used only by `bin/reset-window.sh`. |
+| `finish` | End of seeding: the evaluator copy becomes read-only before verification. |
+| `evaluators-sync [EVALUATORS]` | Evaluator memberships become exactly the list given (Keycloak's `evaluators-active`). |
+
+Companies (fictional):
+
+| Slug | Name | Status | Office |
+|---|---|---|---|
+| `harbourline-demo` | Harbourline Demo Properties Ltd | active | Accra office (demo), GH, GHS, Africa/Accra |
+| `harbourline-demo-evaluator` | Harbourline Demo Properties Ltd (evaluator copy) | read_only | same |
+
+Memberships (from the roster): presenter (`company_owner`), agents and technician in both
+companies; property manager and accountant in the guided company only; seed identities
+in both, **suspended** outside a reset; the verification identity and evaluators in the
+evaluator copy only. Owner and accountant memberships carry `mfa_required`. Portal
+memberships (landlords, tenants) come from accepted invitations in step 4, as in production.
+
+Demo roles (company-specific; system roles are never changed):
+
+- `demo_seed_cashier`: exactly `company.view`, `contact.view`, `lease.view`, `rent.view`,
+  `payment.record`, `payment.allocate` (scope all). None of them is sensitive, so no
+  step-up is needed; the reset job cannot see properties, change settings, approve work,
+  export or create contacts with it.
+- `demo_evaluator`: the property manager's non-sensitive `*.view` permissions minus
+  `audit.view`, `billing.view`, `finance.view`, `privacy.view`, `kyc.view`. No export,
+  create, update, approve or reveal permission. Recomputed on every `apply`, so a view
+  permission added by a future release appears only after review.
+
+Database security: nothing in the demo changes a policy, grant, role attribute or system
+role. The API connects as `estatepro_app` (row-level security) and `estatepro_auth`
+(identity resolution), exactly as in production; the tests confirm row-level security from
+the runtime role (rows invisible across companies and without a company context; writes
+into another company refused).
+
+### How access is decided on every request
+
+The API's single guard re-reads, for every request: the user (disabled or locked users are
+refused), the ACTIVE membership in the company named by `X-Company-Id`, the company status
+(`suspended`/`cancelled` refused; `read_only` refuses everything except GET/HEAD/OPTIONS),
+MFA for owner/office admin/accountant, and the route's permission. Nothing is cached, so a
+suspended membership, disabled user or suspended company is refused on the next request
+even with an unexpired token (tests 4c, 5b, 5h, 5i, 6o).
+
+Endpoints that do not check a company membership (all three verified in the code):
+
+| Endpoint | What it checks instead |
+|---|---|
+| `GET /health` | Public, no data. |
+| `GET /api/v1/me` | Valid token and a usable user; returns only the caller's ACTIVE memberships. |
+| `POST /api/v1/portal-invitations/accept` | Verifies the sign-in token itself, then the single-use invitation token (portal onboarding). |
+
+### Seed identities: the reset window
+
+`bin/reset-window.sh run -- COMMAND` is the only way seed and verification identities
+become usable. It enables them in Keycloak, activates their memberships, makes the
+evaluator copy writable (refused if any evaluator is active in that database), runs the
+reset, then always (success, failure, INT, TERM) suspends the memberships first, makes the
+evaluator copy read-only and disables the Keycloak accounts. If closing fails it exits 70
+with an `ALERT` line. Seed identities can never use the web app (step 2).
+
+### Evaluator expiry
+
+`bin/enforce-access.sh`, every minute (timer in step 7) and after each reset: disables
+expired evaluators in Keycloak, ends their sessions, then makes EstatePro's evaluator
+memberships exactly Keycloak's allowed list. If Keycloak cannot be read it changes nothing
+and fails (alert). Layers, so expiry does not rest on one job:
+
+1. Membership suspension is checked on every API request: no token-lifetime window.
+2. Keycloak disable + session end: no new tokens, refresh refused.
+3. The nightly reset rebuilds the evaluator copy with only the evaluators still allowed.
+4. `check` (step 6 verification) fails on any evaluator not allowed by Keycloak.
+5. Access tokens live 300 s, which bounds anything the layers above miss.
+
+**Limitation:** neither Keycloak nor this EstatePro release can refuse a user at a stored
+time by itself (EstatePro memberships have no end date; `estatepro_auth` bypasses
+row-level security by design, so a database policy cannot add one). Between the expiry
+moment and the next enforcement run, at most about one minute if the timer is healthy, an
+evaluator can still work. Exact-time enforcement would need an application change (a
+membership end date checked by the guard); it is not made here because the demo must not
+change the application.
 
 ## Tests
 
@@ -119,3 +212,10 @@ Measured against Keycloak 26.0.7 and the EstatePro web app's session code (main,
   reset (including failed and interrupted resets), client and role restrictions, password
   rotation, evaluator expiry and revocation, and a gitleaks scan of the repository.
   Random passwords in a temporary directory, deleted on exit.
+- `tests/test-tenancy.sh` (Docker, psql, Playwright; needs the API built from the
+  application checkout): throwaway Keycloak and PostgreSQL, all migrations, bootstrap, the
+  unmodified EstatePro API, then `tests/api-security.mjs` against the real API: bootstrap
+  idempotency and drift, company isolation (API and row-level security), evaluator
+  restrictions, expiry, suspended memberships/users/companies, the reset window (normal,
+  failed, interrupted, failing to close, recovery), role escalation, forged tokens and
+  unauthorised financial operations.

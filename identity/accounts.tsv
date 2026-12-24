@@ -27,4 +27,4 @@ tenant.two@example.org	Ekow	Lartey	seed_tenant2_password	portal	tenant	both
 seed.pm@example.com	Seed	PropertyManager	seed_pm_password	seed	property_manager	both
 seed.sales@example.com	Seed	SalesManager	seed_sales_password	seed	sales_manager	both
 seed.cashier@example.com	Seed	Cashier	seed_cashier_password	seed	demo_seed_cashier	both
-verify.evaluator@example.com	Verify	Evaluator	verify_evaluator_password	verify	property_manager	evaluator
+verify.evaluator@example.com	Verify	Evaluator	verify_evaluator_password	verify	demo_evaluator	evaluator
