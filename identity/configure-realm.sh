@@ -11,7 +11,11 @@
 #  3. seed-direct-grant: a copy of the built-in direct-grant flow that refuses anyone
 #     WITHOUT demo-seed. Bound to the estatepro-seeder client only, so a staff, portal or
 #     evaluator password can never be turned into a token through it (its password grant
-#     has no second factor).
+#     has no second factor). Its one-time-code step is disabled: during a reset window the
+#     portal identities hold demo-seed so that the reset can accept their invitations, and a
+#     landlord who has enrolled an authenticator would otherwise be refused. Its tokens say
+#     amr "pwd" only, so EstatePro still refuses them everything that needs a second factor
+#     (the whole landlord portal, approvals, owner and accountant work).
 #  4. browser-amr refuses anyone WITH demo-seed: seed identities cannot use the web app.
 #  5. Password grants switched off on every other client of the realm (Keycloak's built-in
 #     admin-cli accepts them by default).
@@ -98,6 +102,9 @@ kc get roles/demo-seed -r "$R" >/dev/null 2>&1 || \
 # 3. seeder client: only demo-seed identities
 copy_flow "direct grant" seed-direct-grant
 role_gate seed-direct-grant seed-only direct-grant-validate-password true
+otp_sub="$(exec_field seed-direct-grant displayName "seed-direct-grant Direct Grant - Conditional OTP" id)"
+[ -n "$otp_sub" ] || { echo "conditional OTP step not found in seed-direct-grant" >&2; exit 1; }
+set_requirement seed-direct-grant "$otp_sub" DISABLED
 seeder="$(kc get clients -r "$R" -q clientId=estatepro-seeder --fields id --format csv --noquotes)"
 kc update "clients/$seeder" -r "$R" -s "authenticationFlowBindingOverrides.direct_grant=$(flow_id seed-direct-grant)" >/dev/null
 

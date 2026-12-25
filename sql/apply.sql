@@ -39,12 +39,16 @@ INSERT INTO changes SELECT 'company ' || slug || ' status ' || status FROM s;
 
 -- 2. Company-specific roles (system roles are never changed).
 --    demo_seed_cashier: what the reset job needs to record and allocate fictional receipts.
+--    demo_seed_settings: what the reset job needs to set the lettings settings (rent lead time,
+--    payment instructions); no system role has settings.manage without far more.
 --    demo_evaluator: read-only views only; no export, nothing sensitive, no audit, billing,
 --    finance, privacy or KYC screens. Derived from the property manager's view permissions
 --    so new view permissions do not appear without review: anything not listed is denied.
 CREATE TEMP TABLE wanted_grants ON COMMIT DROP AS
 SELECT 'demo_seed_cashier'::text AS role_key, k AS permission_key, 'all'::text AS scope
   FROM unnest(ARRAY['company.view', 'contact.view', 'lease.view', 'rent.view', 'payment.record', 'payment.allocate']) k
+UNION ALL
+SELECT 'demo_seed_settings', k, 'all' FROM unnest(ARRAY['company.view', 'settings.manage']) k
 UNION ALL
 SELECT 'demo_evaluator', rp.permission_key, rp.scope
   FROM role_permissions rp
@@ -61,8 +65,8 @@ BEGIN
     RAISE EXCEPTION 'demo_evaluator would receive a permission that is not a plain view';
   END IF;
   IF EXISTS (SELECT 1 FROM wanted_grants w JOIN permissions p ON p.key = w.permission_key
-              WHERE w.role_key = 'demo_seed_cashier' AND p.is_sensitive) THEN
-    RAISE EXCEPTION 'demo_seed_cashier would receive a sensitive permission';
+              WHERE w.role_key IN ('demo_seed_cashier', 'demo_seed_settings') AND p.is_sensitive) THEN
+    RAISE EXCEPTION 'a demo seed role would receive a sensitive permission';
   END IF;
 END $$;
 
@@ -72,19 +76,20 @@ WITH ins AS (
     FROM demo_companies d
    CROSS JOIN (VALUES
      ('demo_seed_cashier', 'Demo seed cashier', 'Demo reset job only: records and allocates fictional receipts.'),
+     ('demo_seed_settings', 'Demo seed settings', 'Demo reset job only: sets the lettings settings.'),
      ('demo_evaluator', 'Demo evaluator (read-only)', 'Evaluator access: views only, no exports.')) v(key, name, description)
   ON CONFLICT (company_id, key) DO NOTHING
   RETURNING key)
 INSERT INTO changes SELECT 'role ' || key || ' created' FROM ins;
 
 WITH r AS (UPDATE roles SET archived_at = NULL, updated_at = now()
-            WHERE company_id IN (SELECT id FROM demo_companies) AND key IN ('demo_seed_cashier', 'demo_evaluator')
+            WHERE company_id IN (SELECT id FROM demo_companies) AND key IN ('demo_seed_cashier', 'demo_seed_settings', 'demo_evaluator')
               AND archived_at IS NOT NULL RETURNING key)
 INSERT INTO changes SELECT 'role ' || key || ' restored' FROM r;
 
 CREATE TEMP TABLE demo_roles ON COMMIT DROP AS
 SELECT r.id, r.company_id, r.key FROM roles r
- WHERE r.company_id IN (SELECT id FROM demo_companies) AND r.key IN ('demo_seed_cashier', 'demo_evaluator');
+ WHERE r.company_id IN (SELECT id FROM demo_companies) AND r.key IN ('demo_seed_cashier', 'demo_seed_settings', 'demo_evaluator');
 
 WITH del AS (
   DELETE FROM role_permissions rp USING demo_roles dr

@@ -94,7 +94,8 @@ case "$cmd" in
     psql_run -1 -f "$HERE/platform-staff.sql"
     provision "$GUIDED_SLUG" "Harbourline Demo Properties Ltd"
     provision "$EVALUATOR_SLUG" "Harbourline Demo Properties Ltd (evaluator copy)"
-    { preamble; cat "$HERE/apply.sql"; } | psql_run -1 -f - ;;
+    { preamble; cat "$HERE/apply.sql"; } | psql_run -1 -f -
+    { preamble; cat "$HERE/bank-account.sql"; } | psql_run -1 -f - ;;
   check)
     out="$({ preamble "${1:-}"; cat "$HERE/check.sql"; } | psql_run -1 -v "reset_window=${RESET_WINDOW:-false}" -f -)"
     if [ -n "$out" ]; then echo "$out"; echo "check: $(echo "$out" | wc -l) problem(s)" >&2; exit 1; fi

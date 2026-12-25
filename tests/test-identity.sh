@@ -58,25 +58,29 @@ sed 's/\tstaff-mfa\taccountant/\tstaff\taccountant/' "$ROOT/identity/accounts.ts
 check "1c MFA role without second factor refused" bash -c "! ROSTER=$WORK/bad2.tsv bash $ROOT/identity/manage-users.sh validate 2>/dev/null"
 awk -F'\t' 'BEGIN{OFS="\t"} $1=="seed.pm@example.com"{$6="company_owner"} {print}' "$ROOT/identity/accounts.tsv" > "$WORK/bad3.tsv"
 check "1d reset identity with an MFA role refused" bash -c "! ROSTER=$WORK/bad3.tsv bash $ROOT/identity/manage-users.sh validate 2>/dev/null"
+awk -F'\t' 'BEGIN{OFS="\t"} $1=="landlord.one@example.org"{$5="portal"} {print}' "$ROOT/identity/accounts.tsv" > "$WORK/bad4.tsv"
+check "1e landlord without a second factor refused" bash -c "! ROSTER=$WORK/bad4.tsv bash $ROOT/identity/manage-users.sh validate 2>/dev/null"
 
 echo "== 2. Creation and idempotent synchronisation"
 before="$(count_users)"
-out="$(mu ensure)"; check "2a first ensure creates 14" grep -q "ensure: 14 created, 0 updated, 0 unchanged" <<<"$out"
-out="$(mu ensure)"; check "2b second ensure changes nothing" grep -q "ensure: 0 created, 0 updated, 14 unchanged" <<<"$out"
-check "2c no duplicates (user count +14)" test "$(count_users)" = "$((before + 14))"
+out="$(mu ensure)"; check "2a first ensure creates 15" grep -q "ensure: 15 created, 0 updated, 0 unchanged" <<<"$out"
+out="$(mu ensure)"; check "2b second ensure changes nothing" grep -q "ensure: 0 created, 0 updated, 15 unchanged" <<<"$out"
+check "2c no duplicates (user count +15)" test "$(count_users)" = "$((before + 15))"
 check "2d seed identities created disabled" test "$(enabled seed.pm@example.com)" = false
 check "2e staff created enabled" test "$(enabled demo.pm@example.com)" = true
 check "2f owner must enrol an authenticator" bash -c "$KC_EXEC get users/$(kc_user_id presenter@example.com) -r estatepro-demo </dev/null | grep -q CONFIGURE_TOTP"
+check "2g landlord must enrol an authenticator" bash -c "$KC_EXEC get users/$(kc_user_id landlord.one@example.org) -r estatepro-demo </dev/null | grep -q CONFIGURE_TOTP"
+check "2h tenant has no authenticator step" bash -c "! $KC_EXEC get users/$(kc_user_id tenant.one@example.org) -r estatepro-demo </dev/null | grep -q CONFIGURE_TOTP"
 
 echo "== 3. Drift is corrected, and only drift"
 kc update "users/$(kc_user_id demo.pm@example.com)" -r estatepro-demo -s firstName=Tampered >/dev/null
 kc update "users/$(kc_user_id seed.pm@example.com)" -r estatepro-demo -s enabled=true >/dev/null
 kc add-roles -r estatepro-demo --uid "$(kc_user_id demo.agent1@example.com)" --rolename demo-seed >/dev/null
 out="$(mu ensure)"
-check "3a three accounts updated" grep -q "ensure: 0 created, 3 updated, 11 unchanged" <<<"$out"
+check "3a three accounts updated" grep -q "ensure: 0 created, 3 updated, 12 unchanged" <<<"$out"
 check "3b seed account disabled again" test "$(enabled seed.pm@example.com)" = false
 check "3c stray demo-seed role removed" bash -c "! $KC_EXEC get roles/demo-seed/users -r estatepro-demo --fields email </dev/null | grep -q demo.agent1"
-out="$(mu ensure)"; check "3d then unchanged again" grep -q "0 updated, 14 unchanged" <<<"$out"
+out="$(mu ensure)"; check "3d then unchanged again" grep -q "0 updated, 15 unchanged" <<<"$out"
 
 echo "== 4. Seed identities outside a reset (negative)"
 check "4a disabled seed account cannot get a token" test "$(seeder_grant seed.pm@example.com "$(sec seed_pm_password)")" != token
@@ -86,12 +90,15 @@ echo "== 5. seed run: enabled only while the reset runs"
 inside="$(bash "$ROOT/identity/manage-users.sh" seed run -- bash -c "
   curl -s -d grant_type=password -d client_id=estatepro-seeder -d client_secret=$SEEDER -d username=seed.pm@example.com --data-urlencode password=$(sec seed_pm_password) $TOKEN_URL | grep -q access_token && echo seed-ok
   curl -s -d grant_type=password -d client_id=estatepro-seeder -d client_secret=$SEEDER -d username=landlord.one@example.org --data-urlencode password=$(sec seed_landlord1_password) $TOKEN_URL | grep -q access_token && echo portal-ok
+  curl -s -d grant_type=password -d client_id=estatepro-seeder -d client_secret=$SEEDER -d username=tenant.one@example.org --data-urlencode password=$(sec seed_tenant1_password) $TOKEN_URL | grep -q access_token && echo tenant-ok
 " 2>/dev/null)"
 check "5a seed account gets a token during the reset" grep -q seed-ok <<<"$inside"
-check "5b portal identity can accept its invitation during the reset" grep -q portal-ok <<<"$inside"
+check "5b landlord can accept its invitation during the reset (authenticator step lifted)" grep -q portal-ok <<<"$inside"
+check "5b2 tenant can accept its invitation during the reset" grep -q tenant-ok <<<"$inside"
 check "5c seed account disabled after the reset" test "$(enabled seed.pm@example.com)" = false
 check "5d portal identity refused by the seeder client after the reset" test "$(seeder_grant landlord.one@example.org "$(sec seed_landlord1_password)")" = denied
-check "5e portal identity can use the web app after the reset" test "$(browser landlord.one@example.org "$(sec seed_landlord1_password)" "$REDIRECT" | outcome)" = signed_in
+check "5e tenant can use the web app after the reset" test "$(browser tenant.one@example.org "$(sec seed_tenant1_password)" "$REDIRECT" | outcome)" = signed_in
+check "5e2 landlord must enrol an authenticator again after the reset" bash -c "$KC_EXEC get users/$(kc_user_id landlord.one@example.org) -r estatepro-demo </dev/null | grep -q CONFIGURE_TOTP"
 set +e; bash "$ROOT/identity/manage-users.sh" seed run -- bash -c 'exit 7' >/dev/null 2>&1; code=$?; set -e
 check "5f a failing reset keeps its exit code" test "$code" = 7
 check "5g and still disables the seed accounts" test "$(enabled seed.pm@example.com)" = false
@@ -121,7 +128,7 @@ check "7d old password refused" test "$(browser demo.pm@example.com "$old_pw" "$
 check "7e new password accepted" test "$(browser demo.pm@example.com "$(sec demo_pm_password)" "$REDIRECT" | outcome)" = signed_in
 out="$(mu rotate-passwords demo.pm@example.com)"
 check "7f rotating again with the same secret is reported unchanged" grep -q "unchanged demo.pm@example.com" <<<"$out"
-out="$(mu ensure)"; check "7g ensure never resets passwords" grep -q "14 unchanged" <<<"$out"
+out="$(mu ensure)"; check "7g ensure never resets passwords" grep -q "0 updated, 15 unchanged" <<<"$out"
 
 echo "== 8. Evaluators: 14-day expiry, revocation"
 check "8a more than 14 days refused" bash -c "! bash $ROOT/identity/manage-users.sh evaluator-add eval.one@example.net 'Eval One' 15 >/dev/null 2>&1"

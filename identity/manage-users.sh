@@ -40,6 +40,19 @@ log() { printf '%s\n' "$*"; }
 user_json() { kc get "users/$1" -r "$R"; }
 has_role() { kc get "users/$1/role-mappings/realm" -r "$R" | python3 -c "import json,sys;print(any(r['name']=='demo-seed' for r in json.load(sys.stdin)))"; }
 end_sessions() { kc create "users/$1/logout" -r "$R" >/dev/null 2>&1 || true; }
+# The "set up an authenticator app" step at the next sign-in, for a user who has none yet
+# ($2 true), or lifted ($2 false). Echoes "changed" when it changed something.
+otp_action() { # id true|false
+  local has_otp actions
+  has_otp="$(kc get "users/$1/credentials" -r "$R" | python3 -c "import json,sys;print(any(c.get('type')=='otp' for c in json.load(sys.stdin)))")"
+  actions="$(user_json "$1" | python3 -c "import json,sys;print(json.dumps(json.load(sys.stdin).get('requiredActions',[])))")"
+  local want; want="$(python3 -c "
+import json,sys
+a=[x for x in json.loads(sys.argv[1]) if x!='CONFIGURE_TOTP']
+if sys.argv[2]=='true' and sys.argv[3]=='False': a.append('CONFIGURE_TOTP')
+print(json.dumps(a))" "$actions" "$2" "$has_otp")"
+  if [ "$want" != "$actions" ]; then kc update "users/$1" -r "$R" -s "requiredActions=$want" >/dev/null; echo changed; fi
+}
 set_role() { # id email true|false
   local current; current="$(has_role "$1")"
   if [ "$3" = true ] && [ "$current" = False ]; then kc add-roles -r "$R" --uid "$1" --rolename demo-seed >/dev/null; echo changed
@@ -55,7 +68,7 @@ validate() {
     case " $seen " in *" $email "*) echo "duplicate: $email" >&2; errors=1 ;; esac
     seen="$seen $email"
     [[ "$file" =~ ^[a-z0-9_]+$ ]] || { echo "bad secret file name for $email" >&2; errors=1; }
-    case "$kind" in staff|staff-mfa|portal|seed|verify) ;; *) echo "bad kind $kind for $email" >&2; errors=1 ;; esac
+    case "$kind" in staff|staff-mfa|portal|portal-mfa|seed|verify) ;; *) echo "bad kind $kind for $email" >&2; errors=1 ;; esac
     case "$company" in guided|evaluator|both) ;; *) echo "bad company $company for $email" >&2; errors=1 ;; esac
     if [[ " $MFA_ROLES " == *" $role "* ]] && [ "$kind" != staff-mfa ]; then
       echo "$email has $role, which needs a second factor: kind must be staff-mfa" >&2; errors=1
@@ -63,8 +76,12 @@ validate() {
     if [ "$kind" = seed ] || [ "$kind" = verify ]; then
       [[ " $MFA_ROLES " == *" $role "* ]] && { echo "$email: a reset identity cannot hold an MFA role" >&2; errors=1; }
     fi
-    if [ "$kind" = portal ] && [ "$role" != landlord ] && [ "$role" != tenant ]; then
+    if [[ "$kind" == portal* ]] && [ "$role" != landlord ] && [ "$role" != tenant ]; then
       echo "$email: portal accounts are landlord or tenant" >&2; errors=1
+    fi
+    # EstatePro's landlord portal needs a second factor for everything it shows.
+    if [ "$role" = landlord ] && [ "$kind" != portal-mfa ]; then
+      echo "$email: landlords need a second factor: kind must be portal-mfa" >&2; errors=1
     fi
     if [ "$kind" = verify ] && [ "$company" != evaluator ]; then
       echo "$email: the verification identity belongs to the evaluator copy only" >&2; errors=1
@@ -75,7 +92,8 @@ validate() {
 }
 
 reset_kinds() { roster | awk -F'\t' '$5=="seed"||$5=="verify"{print $1}'; }
-portal_emails() { roster | awk -F'\t' '$5=="portal"{print $1}'; }
+portal_emails() { roster | awk -F'\t' '$5=="portal"||$5=="portal-mfa"{print $1}'; }
+portal_mfa_emails() { roster | awk -F'\t' '$5=="portal-mfa"{print $1}'; }
 
 ensure() {
   validate >/dev/null
@@ -83,7 +101,7 @@ ensure() {
   local created=0 updated=0 unchanged=0
   while IFS=$'\t' read -r email first last file kind role company; do
     local want_enabled=true want_role=false actions='[]'
-    case "$kind" in seed|verify) want_enabled=false; want_role=true ;; staff-mfa) actions='["CONFIGURE_TOTP"]' ;; esac
+    case "$kind" in seed|verify) want_enabled=false; want_role=true ;; staff-mfa|portal-mfa) actions='["CONFIGURE_TOTP"]' ;; esac
     local id; id="$(kc_user_id "$email")"
     if [ -z "$id" ]; then
       local pw; pw="$(secret "$file")"
@@ -101,6 +119,8 @@ import json,sys
 u=json.load(sys.stdin); want={'firstName':sys.argv[1],'lastName':sys.argv[2],'emailVerified':True,'enabled':sys.argv[3]=='true'}
 print(' '.join(f'-s {k}={str(v).lower() if isinstance(v,bool) else v}' for k,v in want.items() if u.get(k)!=v))" "$first" "$last" "$want_enabled")"
     local role_change; role_change="$(set_role "$id" "$email" "$want_role")"
+    # Closed state for landlords: enrol an authenticator at the next sign-in until they have one.
+    [ "$kind" = portal-mfa ] && role_change="$role_change$(otp_action "$id" true)"
     if [ -n "$diff" ]; then
       # shellcheck disable=SC2086
       kc update "users/$id" -r "$R" $diff >/dev/null
@@ -160,6 +180,13 @@ seed_state() { # true|false
     set_role "$id" "$email" "$value" >/dev/null
     [ "$value" = false ] && end_sessions "$id"
   done < <(portal_emails)
+  # Landlords (portal-mfa): Keycloak refuses any password grant while a sign-in step is
+  # pending, so the "set up an authenticator" step is lifted for the reset and put back after
+  # (for those who have not enrolled one yet).
+  while read -r email; do
+    local id; id="$(kc_user_id "$email")"; [ -n "$id" ] || continue
+    if [ "$value" = true ]; then otp_action "$id" false >/dev/null; else otp_action "$id" true >/dev/null; fi
+  done < <(portal_mfa_emails)
   log "reset identities enabled=$value"
 }
 

@@ -7,7 +7,9 @@
 #   staff      sign-in through the web app
 #   staff-mfa  as staff, and must enrol an authenticator app (EstatePro requires a second
 #              factor for company_owner, office_admin and accountant)
-#   portal     landlord or tenant portal user (portal access comes from an invitation)
+#   portal     tenant portal user (portal access comes from an invitation)
+#   portal-mfa as portal, and must enrol an authenticator app: EstatePro's landlord portal
+#              needs a second factor for everything it shows (all landlords)
 #   seed       nightly reset only: realm role demo-seed, disabled outside a reset, refused
 #              by the web app, the only accounts the seeder client accepts
 #   verify     acceptance checks only: same controls as seed
@@ -20,11 +22,12 @@ demo.agent1@example.com	Akosua	Mensah	demo_agent_password	staff	agent	both
 demo.agent2@example.com	Kojo	Darko	demo_agent_password	staff	agent	both
 demo.tech@example.com	Edem	Tetteh	demo_tech_password	staff	maintenance_staff	both
 demo.accounts@example.com	Yaa	Boateng	demo_accountant_password	staff-mfa	accountant	guided
-landlord.one@example.org	Serwaa	Ankrah	seed_landlord1_password	portal	landlord	both
-landlord.two@example.org	Fiifi	Acquah	seed_landlord2_password	portal	landlord	both
+landlord.one@example.org	Serwaa	Ankrah	seed_landlord1_password	portal-mfa	landlord	both
+landlord.two@example.org	Fiifi	Acquah	seed_landlord2_password	portal-mfa	landlord	both
 tenant.one@example.org	Dzifa	Kumi	seed_tenant1_password	portal	tenant	both
 tenant.two@example.org	Ekow	Lartey	seed_tenant2_password	portal	tenant	both
 seed.pm@example.com	Seed	PropertyManager	seed_pm_password	seed	property_manager	both
 seed.sales@example.com	Seed	SalesManager	seed_sales_password	seed	sales_manager	both
 seed.cashier@example.com	Seed	Cashier	seed_cashier_password	seed	demo_seed_cashier	both
+seed.settings@example.com	Seed	Settings	seed_settings_password	seed	demo_seed_settings	both
 verify.evaluator@example.com	Verify	Evaluator	verify_evaluator_password	verify	demo_evaluator	evaluator

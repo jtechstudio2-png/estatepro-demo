@@ -56,11 +56,17 @@ problems AS (
             OR rp.permission_key IN ('audit.view', 'billing.view', 'finance.view', 'privacy.view', 'kyc.view')))
       OR (r.key = 'demo_seed_cashier' AND rp.permission_key NOT IN
             ('company.view', 'contact.view', 'lease.view', 'rent.view', 'payment.record', 'payment.allocate'))
+      OR (r.key = 'demo_seed_settings' AND rp.permission_key NOT IN ('company.view', 'settings.manage'))
   UNION ALL
   SELECT 'role demo_seed_cashier @ ' || dc.slug || ' has ' || count(rp.*) || ' permissions, expected 6'
     FROM dc JOIN roles r ON r.company_id = dc.id AND r.key = 'demo_seed_cashier'
     LEFT JOIN role_permissions rp ON rp.role_id = r.id
    GROUP BY dc.slug HAVING count(rp.*) <> 6
+  UNION ALL
+  SELECT 'role demo_seed_settings @ ' || dc.slug || ' has ' || count(rp.*) || ' permissions, expected 2'
+    FROM dc JOIN roles r ON r.company_id = dc.id AND r.key = 'demo_seed_settings'
+    LEFT JOIN role_permissions rp ON rp.role_id = r.id
+   GROUP BY dc.slug HAVING count(rp.*) <> 2
   UNION ALL
   SELECT 'system role changed: ' || r.key FROM roles r WHERE r.is_system AND r.company_id IS NOT NULL)
 SELECT problem FROM problems ORDER BY 1;
