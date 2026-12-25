@@ -26,7 +26,7 @@ docker run -d --name "$NAME" -p "127.0.0.1:$PORT:8080" \
 for _ in $(seq 90); do
   curl -sf "http://127.0.0.1:$PORT/realms/estatepro-demo/.well-known/openid-configuration" >/dev/null && break; sleep 2
 done
-docker logs "$NAME" 2>&1 | grep -q "Referenced client scope" && fail "import skipped built-in client scopes"
+grep -q "Referenced client scope" <<< "$(docker logs "$NAME" 2>&1)" && fail "import skipped built-in client scopes"
 
 export KC_EXEC="docker exec $NAME /opt/keycloak/bin/kcadm.sh" KC_ADMIN_PASSWORD="$ADMIN_PW"
 bash "$ROOT/identity/configure-realm.sh"

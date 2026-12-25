@@ -1,0 +1,11 @@
+# Every 15 seconds: an evaluator's access ends at most about 15 s (plus the run time) after
+# the expiry recorded in Keycloak.
+[Unit]
+Description=EstatePro demo: evaluator access enforcement every 15 s
+
+[Timer]
+OnCalendar=*:*:0/15
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

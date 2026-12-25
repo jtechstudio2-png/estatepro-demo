@@ -131,6 +131,12 @@ services:
     secrets: [{source: s3_config, target: s3_config}]
     volumes: [s3data:/data]
     networks: [frontend]
+    healthcheck:   # the S3 port accepts connections only some seconds after the container starts
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8333"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
 
   clamav:
     <<: *hardening
@@ -244,9 +250,11 @@ services:
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./nginx/demo.conf.template:/etc/nginx/templates/demo.conf.template:ro
-      - ${BUILD_DIR}/nginx-access.conf:/etc/nginx/demo-access.conf:ro
+      - ${BUILD_DIR}/nginx-access:/etc/nginx/access:ro
+      - ${BUILD_DIR}/acme:/var/www/acme:ro
       - ${BUILD_DIR}/tls/server.crt:/etc/nginx/tls/server.crt:ro
       - ${BUILD_DIR}/tls/server.key:/etc/nginx/tls/server.key:ro
+      - ${BUILD_DIR}/tls/ca.crt:/etc/nginx/tls/ca.crt:ro
     ports:
       - "${BIND_ADDRESS}:${HTTP_PORT}:80"
       - "${BIND_ADDRESS}:${HTTPS_PORT}:${HTTPS_PORT}"
@@ -290,7 +298,8 @@ services:
     networks: [frontend, backend]
 
 networks:
-  edge: {}
+  edge:
+    ipam: {config: [{subnet: "${EDGE_SUBNET}"}]}
   frontend:
     internal: true
     ipam: {config: [{subnet: "${FRONTEND_SUBNET}"}]}
@@ -299,7 +308,8 @@ networks:
   av_egress:
     internal: true
     ipam: {config: [{subnet: "${AV_EGRESS_SUBNET}"}]}
-  egress: {}
+  egress:
+    ipam: {config: [{subnet: "${EGRESS_SUBNET}"}]}
 
 volumes:
   pgdata: {}

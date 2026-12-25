@@ -12,7 +12,7 @@ const ROOT = E.DEMO_ROOT;
 const API = E.API_URL;
 const KC = E.KC_URL;
 const TOKEN_URL = `${KC}/realms/estatepro-demo/protocol/openid-connect/token`;
-const REDIRECT = 'https://demo.example.test/auth/callback'; // placeholder, never contacted
+const REDIRECT = 'https://demo.example.test/auth/callback'; // reserved .test placeholder: the test browser's request to it fails; the code is read from the request URL
 const secret = (file) => readFileSync(join(E.SECRETS_DIR, file), 'utf8').trim();
 
 // ---------------------------------------------------------------- helpers

@@ -1,0 +1,9 @@
+# Raised when a demo unit fails: an alert-level journal entry and build/ALERT (which the
+# operator's uptime monitoring or a daily check reads). Wire it to e-mail or chat on the host
+# if wanted; the demo containers themselves can never send anything.
+[Unit]
+Description=EstatePro demo: alert for %i
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'logger -p user.alert -t estatepro-demo "unit %i failed"; printf "%%s %%s failed\\n" "$(date -u +%%FT%%TZ)" "%i" >> /opt/estatepro-demo/build/ALERT'

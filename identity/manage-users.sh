@@ -16,7 +16,10 @@
 #   manage-users.sh evaluator-renew EMAIL DAYS
 #   manage-users.sh evaluator-remove EMAIL    end sessions and delete
 #   manage-users.sh evaluators-expire         disable evaluators whose access has ended and
-#                                             end their sessions (run hourly)
+#                                             end their sessions (run every 15 s by the
+#                                             access timer, deploy/systemd)
+#   manage-users.sh evaluators-disable-all    kill switch: disable every evaluator, end sessions
+#   manage-users.sh logout-all                end every session in the demo realm (resets)
 #   manage-users.sh evaluators-active         "email,name" of evaluators still allowed
 #   manage-users.sh evaluators-list           every evaluator with expiry and state
 #
@@ -132,7 +135,7 @@ print(' '.join(f'-s {k}={str(v).lower() if isinstance(v,bool) else v}' for k,v i
   # Nobody outside the roster's reset identities may hold demo-seed (outside a reset).
   local managed; managed="$(roster | cut -f1 | tr '\n' ' ')"
   kc get roles/demo-seed/users -r "$R" --fields email --format csv --noquotes 2>/dev/null | while read -r holder; do
-    if ! reset_kinds | grep -qx "$holder"; then
+    if ! grep -qx "$holder" <<< "$(reset_kinds)"; then
       kc remove-roles -r "$R" --uid "$(kc_user_id "$holder")" --rolename demo-seed >/dev/null; log "removed demo-seed from $holder"
     fi
   done
@@ -235,7 +238,7 @@ case "$cmd" in
     email="${1:?email}"; name="${2:?display name}"; days="${3:-${EVALUATOR_DAYS:-14}}"; mfa="${4:-}"
     [[ "$email" =~ $EMAIL_RE ]] || { echo "invalid e-mail" >&2; exit 2; }
     [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 14 ] || { echo "days must be 1–14 (DM-D5)" >&2; exit 2; }
-    roster | cut -f1 | grep -qx "$email" && { echo "$email is a fixed demo identity" >&2; exit 2; }
+    grep -qx "$email" <<< "$(roster | cut -f1)" && { echo "$email is a fixed demo identity" >&2; exit 2; }
     kc_login
     [ -z "$(kc_user_id "$email")" ] || { echo "$email exists: use evaluator-renew" >&2; exit 2; }
     actions='["UPDATE_PASSWORD"]'; [ "$mfa" = --mfa ] && actions='["UPDATE_PASSWORD","CONFIGURE_TOTP"]'
@@ -249,14 +252,14 @@ case "$cmd" in
     email="${1:?email}"; days="${2:?days}"
     [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] && [ "$days" -le 14 ] || { echo "days must be 1–14 (DM-D5)" >&2; exit 2; }
     kc_login; id="$(kc_user_id "$email")"; [ -n "$id" ] || { echo "no such evaluator" >&2; exit 2; }
-    evaluators | grep -q "^$id," || { echo "$email is not an evaluator" >&2; exit 2; }
+    grep -q "^$id," <<< "$(evaluators)" || { echo "$email is not an evaluator" >&2; exit 2; }
     expires="$(expiry_after_days "$days")"
     kc update "users/$id" -r "$R" -s enabled=true -s "attributes.evaluator_expires_at=$expires" >/dev/null
     log "Evaluator $email renewed; access ends $expires." ;;
   evaluator-remove)
     email="${1:?email}"; kc_login; id="$(kc_user_id "$email")"
     [ -n "$id" ] || { log "no such account $email"; exit 0; }
-    evaluators | grep -q "^$id," || { echo "$email is not an evaluator" >&2; exit 2; }
+    grep -q "^$id," <<< "$(evaluators)" || { echo "$email is not an evaluator" >&2; exit 2; }
     end_sessions "$id"; kc delete "users/$id" -r "$R"; log "deleted $email (sessions ended)" ;;
   evaluators-expire)
     kc_login
@@ -266,6 +269,17 @@ case "$cmd" in
         end_sessions "$id"
       fi
     done ;;
+  evaluators-disable-all)
+    kc_login
+    evaluators | while IFS=, read -r id email _ _ enabled _; do
+      [ "$enabled" = true ] && kc update "users/$id" -r "$R" -s enabled=false >/dev/null && log "disabled $email"
+      end_sessions "$id"
+    done
+    log "every evaluator is disabled" ;;
+  logout-all)
+    kc_login
+    kc create logout-all -r "$R" >/dev/null
+    log "every session in realm $R ended" ;;
   evaluators-active) kc_login; evaluators | awk -F, '$6=="active"{print $2","$3}' ;;
   evaluators-list) kc_login; evaluators | awk -F, '{print $2","$3","$4","$6}' ;;
   *) sed -n '2,23p' "$0"; exit 2 ;;

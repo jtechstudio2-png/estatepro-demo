@@ -15,15 +15,23 @@
 #   G. no outbound communication and no financial action
 #   H. recovery: a crashed service restarts; stop and start keeps the data; seeding again
 #      changes nothing; the edge can be closed to every client and opened again
-#   I. the sign-in rate limit
+#   J. deployment verification (bin/demo-verify.sh smoke and full)            [step 6]
+#   K. the edge switch and the kill switch (bin/demo-edge.sh)                    [step 7]
+#   L. evaluator expiry: a signed-in evaluator is refused soon after expiry      [step 7]
+#   M. resets: golden snapshot, restore, nightly rebuild, fallback to the previous
+#      snapshot, and a double failure that keeps the demo offline (bin/demo-reset.sh)
+#   N. host firewall for the networks with a route out (bin/demo-firewall.sh)    [step 7]
+#   I. the sign-in rate limit (last)
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="${TEST_DIR:-$(mktemp -d /tmp/estatepro-demo-ct.XXXXXX)}"
 export DEMO_BUILD_DIR="$T/build" DEMO_PROJECT=estatepro-demo-ct
 export DEMO_HOST=demo.estatepro.test ID_HOST=id.estatepro.test FILES_HOST=files.estatepro.test
 export HTTPS_PORT="${CT_HTTPS_PORT:-18443}" HTTP_PORT="${CT_HTTP_PORT:-18088}" BIND_ADDRESS=127.0.0.1
-export FRONTEND_SUBNET=10.89.11.0/24 AV_EGRESS_SUBNET=10.89.13.0/24
-export DEMO_ALLOW_CIDRS="127.0.0.1/32 172.16.0.0/12 192.168.0.0/16"
+export FRONTEND_SUBNET=10.89.11.0/24 AV_EGRESS_SUBNET=10.89.13.0/24 EDGE_SUBNET=10.89.10.0/24 EGRESS_SUBNET=10.89.14.0/24
+# This machine's own requests reach nginx through Docker's port proxy, so nginx sees them from
+# the edge network's gateway (10.89.10.1); real clients keep their own addresses.
+export DEMO_ALLOW_CIDRS="127.0.0.1/32 10.89.10.1/32"
 ORIGIN="https://$DEMO_HOST:$HTTPS_PORT"
 HOSTS="$DEMO_HOST=127.0.0.1,$ID_HOST=127.0.0.1,$FILES_HOST=127.0.0.1"
 pass=0; fail=0
@@ -37,6 +45,7 @@ code() { "${CURL[@]}" -o /dev/null -w '%{http_code}' "$@"; }
 
 cleanup() {
   if [ "${KEEP:-0}" = 1 ]; then echo "kept: . bin/demo-env.sh with DEMO_BUILD_DIR=$DEMO_BUILD_DIR"; return; fi
+  DEMO_FW_CHAIN=ESTATEPRO-DEMO-CT bash "$ROOT/bin/demo-firewall.sh" remove >/dev/null 2>&1 || true
   $COMPOSE down -v --remove-orphans >/dev/null 2>&1 || true
   rm -rf "$T"
 }
@@ -226,6 +235,123 @@ DEMO_ALLOW_CIDRS="192.0.2.0/24" bash "$ROOT/bin/demo-init.sh" > /dev/null && $CO
 expect "H7 the edge closed to every client outside the access list (403)" "$(code "$ORIGIN/sign-in")" 403
 bash "$ROOT/bin/demo-init.sh" > /dev/null && $COMPOSE up -d --force-recreate nginx > /dev/null 2>&1; sleep 2
 expect "H8 and opened again" "$(code "$ORIGIN/sign-in")" 200
+
+echo "== M. resets (step 7)"
+RESET=(bash "$ROOT/bin/demo-reset.sh")
+EDGE=(bash "$ROOT/bin/demo-edge.sh")
+# F left an EICAR test document (by design); the first nightly rebuild starts clean.
+t0=$(date +%s); "${RESET[@]}" nightly > "$T/nightly0.log" 2>&1; rc=$?; took=$(( $(date +%s) - t0 ))
+[ "$rc" = 0 ] && [ "$took" -lt 600 ] && ok "M0 nightly rebuild from the used stack: fresh data, verified, online in ${took}s (target under 600 s)" || bad "M0 nightly" "rc $rc ${took}s $(grep -v '^ok' "$T/nightly0.log" | tail -5)"
+docs_before="$(q "SELECT count(*) FROM document_versions WHERE scan_status = 'clean'")"
+"${RESET[@]}" snapshot > "$T/snap.log" 2>&1 && ok "M1 golden snapshot taken" || bad "M1 snapshot" "$(tail -5 "$T/snap.log")"
+grep -q online <<< "$("${EDGE[@]}" status)" && ok "M2 a snapshot leaves the demo online" || bad "M2 online after snapshot"
+bash "$ROOT/bin/demo-verify.sh" full > /dev/null 2>&1   # writes test documents (a session's changes)
+changed="$(q "SELECT count(*) FROM document_versions")"
+t0=$(date +%s); "${RESET[@]}" restore > "$T/restore.log" 2>&1; rc=$?; took=$(( $(date +%s) - t0 ))
+[ "$rc" = 0 ] && ok "M3 restore after a session completes and the edge reopens (${took}s)" || bad "M3 restore" "$(grep -v '^ok' "$T/restore.log" | tail -5)"
+expect "M4 the session's changes are gone (documents back to the snapshot)" "$(q "SELECT count(*) FROM document_versions WHERE scan_status = 'clean'") $(q "SELECT count(*) FROM document_versions WHERE scan_status <> 'clean'")" "$docs_before 0"
+[ "$changed" -gt "$docs_before" ] || bad "M4 precondition: the session added documents" "$changed"
+expect "M5 web sessions are cleared by a restore" "$(q "SELECT count(*) FROM web_sessions")" 0
+expect "M6 seed identities stay disabled after a restore" "$(bash "$ROOT/identity/manage-users.sh" seed status | grep -c 'enabled=True')" 0
+t0=$(date +%s); "${RESET[@]}" nightly > "$T/nightly.log" 2>&1; rc=$?; took=$(( $(date +%s) - t0 ))
+[ "$rc" = 0 ] && [ "$took" -lt 600 ] && ok "M7 nightly rebuild with today's dates, verification and restore in ${took}s (target under 600 s)" || bad "M7 nightly" "rc $rc ${took}s $(grep -v '^ok' "$T/nightly.log" | tail -5)"
+expect "M8 nightly ran the full verification" "$(grep -c '^verify (full): .*, 0 failed' "$T/nightly.log")" 1
+expect "M9 the new snapshot carries today's anchor date" "$(grep '^anchor_date=' "$DEMO_BUILD_DIR/golden/current/MANIFEST" | cut -d= -f2)" "$(date -u +%F)"
+mv "$DEMO_BUILD_DIR/secrets/accounts/seed_pm_password" "$T/held"
+"${RESET[@]}" nightly > "$T/fallback.log" 2>&1; rc=$?
+expect "M10 a failed rebuild falls back to the previous snapshot and stays online (exit 75)" "$rc $("${EDGE[@]}" status | head -1)" "75 edge: online"
+printf x >> "$DEMO_BUILD_DIR/golden/current/media.tar"
+"${RESET[@]}" nightly > "$T/double.log" 2>&1; rc=$?
+expect "M11 rebuild and fallback both failing: the demo stays offline (exit 1)" "$rc $("${EDGE[@]}" status | head -1) $(code "$ORIGIN/sign-in")" "1 edge: offline 403"
+grep -q "checksum mismatch" "$T/double.log" && ok "M12 a corrupted snapshot is detected by its checksum" || bad "M12 checksum"
+mv "$T/held" "$DEMO_BUILD_DIR/secrets/accounts/seed_pm_password"; truncate -s -1 "$DEMO_BUILD_DIR/golden/current/media.tar"
+"${RESET[@]}" restore > "$T/recover.log" 2>&1 && [ "$(code "$ORIGIN/sign-in")" = 200 ] && ok "M13 the operator recovers with a restore" || bad "M13 recover" "$(tail -3 "$T/recover.log")"
+( flock 8; sleep 20 ) 8> "$DEMO_BUILD_DIR/reset.lock" & holder=$!; sleep 1
+"${RESET[@]}" snapshot > "$T/locked.log" 2>&1; rc=$?
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+[ "$rc" != 0 ] && grep -q "another reset is running" "$T/locked.log" && ok "M14 only one reset at a time" || bad "M14 reset lock" "$rc"
+expect "M15 three snapshots at most are kept" "$(( $(find "$DEMO_BUILD_DIR/golden" -mindepth 1 -maxdepth 1 -type d -name '20*Z' | wc -l) <= 3 ))" 1
+
+echo "== J. deployment verification (step 6)"
+docs_pre="$(q "SELECT count(*) FROM document_versions"):$(q "SELECT count(*) FROM leases")"
+bash "$ROOT/bin/demo-verify.sh" smoke > "$T/verify-smoke.log" 2>&1
+expect "J1 smoke verification passes on the seeded stack" "$(tail -1 "$T/verify-smoke.log" | grep -c ', 0 failed')" 1
+grep -q '^FAIL' "$T/verify-smoke.log" && bad "J1 smoke failures" "$(grep '^FAIL' "$T/verify-smoke.log" | head -3)"
+expect "J2 smoke verification changes no data" "$(q "SELECT count(*) FROM document_versions"):$(q "SELECT count(*) FROM leases")" "$docs_pre"
+bash "$ROOT/bin/demo-verify.sh" full > "$T/verify-full.log" 2>&1
+expect "J3 full verification passes (API checks in a reset window, uploads, EICAR)" "$(tail -1 "$T/verify-full.log" | grep -c ', 0 failed')" 1
+grep -q '^FAIL' "$T/verify-full.log" && bad "J3 full failures" "$(grep '^FAIL' "$T/verify-full.log" | head -3)"
+cp "$DEMO_BUILD_DIR/tls/server.crt" "$T/crt.bak"
+openssl req -x509 -key "$DEMO_BUILD_DIR/tls/server.key" -subj "/CN=wrong.example" -out "$T/wrong.crt" -days 1 2>/dev/null   # same key: nginx loads it
+cat "$T/wrong.crt" > "$DEMO_BUILD_DIR/tls/server.crt"; $COMPOSE exec -T nginx nginx -s reload 2>/dev/null; sleep 2
+bash "$ROOT/bin/demo-verify.sh" smoke > "$T/verify-bad.log" 2>&1; rc=$?
+[ "$rc" != 0 ] && grep -q '^FAIL V1[45]' "$T/verify-bad.log" && ok "J4 verification fails on a wrong or untrusted certificate" || bad "J4 wrong certificate not detected" "$rc"
+cat "$T/crt.bak" > "$DEMO_BUILD_DIR/tls/server.crt"; $COMPOSE exec -T nginx nginx -s reload 2>/dev/null; sleep 2
+bash "$ROOT/bin/demo-reset.sh" restore > "$T/restore-j.log" 2>&1 && ok "J5 restore discards the test documents of the full verification" || bad "J5 restore after full verification" "$(tail -3 "$T/restore-j.log")"
+
+echo "== K. edge switch and kill switch (step 7)"
+"${EDGE[@]}" offline "suite" > /dev/null 2>&1
+expect "K1 edge offline: outside clients refused" "$(code "$ORIGIN/sign-in")" 403
+expect "K2 edge offline: the demo's own network still served (resets, verification)" "$(docker exec "$(cid nginx)" curl -s --cacert /etc/nginx/tls/ca.crt -o /dev/null -w '%{http_code}' "$ORIGIN/sign-in")" 200
+expect "K3 the offline state and its reason are recorded" "$("${EDGE[@]}" status | head -1)" "edge: offline"
+bash "$ROOT/bin/demo-init.sh" > /dev/null 2>&1
+expect "K4 the offline state survives re-running demo-init" "$("${EDGE[@]}" status | head -1)" "edge: offline"
+"${EDGE[@]}" online > "$T/online.log" 2>&1 && ok "K5 edge online after the smoke verification passed" || bad "K5 edge online" "$(tail -3 "$T/online.log")"
+expect "K6 outside clients served again" "$(code "$ORIGIN/sign-in")" 200
+$COMPOSE stop clamav > /dev/null 2>&1
+"${EDGE[@]}" offline "suite" > /dev/null 2>&1
+"${EDGE[@]}" online > "$T/online-bad.log" 2>&1; rc=$?
+[ "$rc" != 0 ] && [ "$(code "$ORIGIN/sign-in")" = 403 ] && ok "K7 edge stays offline when verification fails (scanner stopped)" || bad "K7 fail-closed online" "$rc"
+$COMPOSE up -d --wait clamav > /dev/null 2>&1
+bash "$ROOT/identity/manage-users.sh" evaluator-add kill.suite@example.com "Kill Suite" 2 > /dev/null 2>&1; bash "$ROOT/bin/enforce-access.sh" > /dev/null 2>&1
+t0=$(date +%s); "${EDGE[@]}" kill "suite" > "$T/kill.log" 2>&1; took=$(( $(date +%s) - t0 ))
+[ "$(code "$ORIGIN/sign-in")" = 403 ] && grep -q "kill.suite@example.com" <<< "$(bash "$ROOT/identity/manage-users.sh" evaluators-list | grep ',ended$')" \
+  && ok "K8 kill switch: edge offline, every evaluator disabled, sessions ended (${took}s)" || bad "K8 kill switch" "$(tail -3 "$T/kill.log")"
+bash "$ROOT/identity/manage-users.sh" evaluator-remove kill.suite@example.com > /dev/null 2>&1; bash "$ROOT/bin/enforce-access.sh" > /dev/null 2>&1
+"${EDGE[@]}" online > /dev/null 2>&1 && ok "K9 edge back online after the kill switch" || bad "K9 back online"
+
+echo "== L. evaluator expiry (step 7)"
+EM=expiry.suite@example.com; PW="$(openssl rand -base64 18)"
+bash "$ROOT/identity/manage-users.sh" evaluator-add "$EM" "Expiry Suite" 1 > /dev/null 2>&1
+# kcadm in a subshell: identity/lib.sh sets errexit, which must not leak into this suite
+# shellcheck disable=SC1091
+kc() { ( . "$ROOT/identity/lib.sh"; kc_login > /dev/null 2>&1; kc "$@" ); }
+EID="$(kc get users -r estatepro-demo -q "email=$EM" --fields id | jq -r '.[0].id')"
+kc set-password -r estatepro-demo --userid "$EID" --new-password "$PW" > /dev/null 2>&1; kc update "users/$EID" -r estatepro-demo -s 'requiredActions=[]' > /dev/null
+bash "$ROOT/bin/enforce-access.sh" > /dev/null 2>&1
+printf '%s' "$PW" > "$T/expiry_pw"
+out="$(COOKIE_FILE="$T/expiry_cookie" NODE_PATH="$(npm root -g)" node "$ROOT/tests/web-signin.cjs" "$ORIGIN" "$EM" "$PW" "$T/expiry_totp" / "$HOSTS")"
+bff() { "${CURL[@]}" -o /dev/null -w '%{http_code}' -H "cookie: $(cat "$T/expiry_cookie")" "$ORIGIN/bff/leases?limit=1"; }
+[[ "$out" == *'"signed_in"'* ]] && [[ "$out" == *"read-only"* ]] && [ "$(bff)" = 200 ] && ok "L1 a real evaluator signs in through the browser and reads the evaluator copy" || bad "L1 evaluator sign-in" "${out:0:300}"
+exp_at=$(( $(date +%s) + 30 )); kc update "users/$EID" -r estatepro-demo -s "attributes.evaluator_expires_at=$(date -u -d "@$exp_at" +%Y-%m-%dT%H:%M:%SZ)" > /dev/null
+( while :; do flock -E 0 -n "$DEMO_BUILD_DIR/reset.lock" bash "$ROOT/bin/enforce-access.sh" > /dev/null 2>&1; sleep 15; done ) & timer=$!
+refused=""; for _ in $(seq 120); do c="$(bff)"; if [ "$c" != 200 ]; then refused="$c $(( $(date +%s) - exp_at ))"; break; fi; sleep 1; done
+kill "$timer" 2>/dev/null; wait "$timer" 2>/dev/null
+lag="${refused#* }"
+[ -n "$refused" ] && [ "${refused%% *}" = 403 ] && [ "$lag" -ge 0 ] && [ "$lag" -le 25 ] && ok "L2 the open session is refused ${lag}s after expiry (timer every 15 s)" || bad "L2 expiry" "${refused:-never refused}"
+grep -q ",ended$" <<< "$(bash "$ROOT/identity/manage-users.sh" evaluators-list | grep "$EM")" && ok "L3 the Keycloak account is disabled at expiry" || bad "L3 account not disabled"
+expect "L4 the EstatePro membership is suspended" "$(q "SELECT m.status FROM company_memberships m JOIN users u ON u.id = m.user_id WHERE lower(u.email::text) = '$EM'")" suspended
+bash "$ROOT/identity/manage-users.sh" evaluator-remove "$EM" > /dev/null 2>&1; bash "$ROOT/bin/enforce-access.sh" > /dev/null 2>&1
+grep -q "$EM" <<< "$(bash "$ROOT/identity/manage-users.sh" evaluators-list)" && bad "L5 evaluator removed" || ok "L5 the evaluator's account is deleted at the end (attendee data)"
+
+echo "== N. host firewall (step 7)"
+if [ "$(id -u)" = 0 ] && iptables -nL DOCKER-USER > /dev/null 2>&1; then
+  out443() { docker exec "$(cid nginx)" sh -c 'curl -s -m 6 -o /dev/null https://1.1.1.1; echo $?'; }
+  sq_port() { docker exec "$(cid egress)" bash -c "timeout 6 bash -c 'exec 3<>/dev/tcp/1.1.1.1/$1' 2>/dev/null && echo open || echo closed"; }
+  before="$(out443)"
+  DEMO_FW_CHAIN=ESTATEPRO-DEMO-CT bash "$ROOT/bin/demo-firewall.sh" apply > /dev/null
+  after="$(out443)"
+  [ "$before" != 28 ] && [ "$after" = 28 ] && ok "N1 nginx can no longer open connections out of the machine (curl exit $before -> $after)" || bad "N1 edge outbound" "$before -> $after"
+  expect "N2 the egress proxy still reaches port 443 (signature downloads)" "$(sq_port 443)" open
+  expect "N3 the egress proxy cannot reach mail ports (25)" "$(sq_port 25)" closed
+  expect "N4 clients still reach the demo" "$(code "$ORIGIN/sign-in")" 200
+  drops="$(iptables -nvL ESTATEPRO-DEMO-CT | awk '$3=="DROP"{s+=$1} END{print s+0}')"
+  [ "$drops" -gt 0 ] && ok "N5 refused attempts are counted and logged ($drops packets)" || bad "N5 drop counters"
+  DEMO_FW_CHAIN=ESTATEPRO-DEMO-CT bash "$ROOT/bin/demo-firewall.sh" apply > /dev/null
+  expect "N6 applying again is idempotent (one jump rule)" "$(iptables -S DOCKER-USER | grep -c 'ESTATEPRO-DEMO-CT$')" 1
+else
+  bad "N firewall checks need root and Docker's iptables chains"
+fi
 
 echo "== I. rate limit (last: it uses up this address's sign-in allowance)"
 limited=0

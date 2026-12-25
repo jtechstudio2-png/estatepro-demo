@@ -17,9 +17,9 @@ from an approved, merged release; only configuration differs.
 | 3 | Company bootstrap, memberships, role isolation | Tested (`tests/test-tenancy.sh`) |
 | 4 | Fictional data seed through the EstatePro API, portal invitations | Tested (`tests/test-seed.sh`) |
 | 5 | Docker images, Compose, nginx, egress proxy, network isolation | Tested (`tests/test-containers.sh`) |
-| 6 | Verification script (acceptance checks) | To do |
-| 7 | Nightly reset job with rollback | To do |
-| 8 | Deployment guide (steps, DNS records, secrets) | To do |
+| 6 | Deployment verification (`bin/demo-verify.sh`) | Tested (`tests/test-containers.sh` J) |
+| 7 | Nightly reset, golden snapshot, fallback, evaluator expiry timer, kill switch, host firewall | Tested (`tests/test-containers.sh` K–N) |
+| 8 | Deployment and handover guide | `docs/DEPLOYMENT.md` (not yet deployed: needs the product owner's hosting decisions) |
 
 ## Identity (step 1)
 
@@ -57,7 +57,7 @@ only `pwd`. The presenter must sign out and in once more before owner screens op
 | `seed enable` / `disable` / `status` | Manual control; `disable` also ends their sessions. |
 | `evaluator-add EMAIL "NAME" [DAYS] [--mfa]` | 1–14 days (DM-D5), default 14. Random temporary password shown once, to be delivered out of band and changed at first sign-in. |
 | `evaluator-renew EMAIL DAYS` | New expiry, 1–14 days from now; re-enables. |
-| `evaluators-expire` | Disables every evaluator whose `evaluator_expires_at` has passed and ends their sessions. Idempotent. To run hourly (step 7 adds the timer). |
+| `evaluators-expire` | Disables every evaluator whose `evaluator_expires_at` has passed and ends their sessions. Idempotent. Run every 15 s by `deploy/systemd/estatepro-demo-access.timer`. |
 | `evaluator-remove EMAIL` | Ends sessions and deletes the account. |
 | `evaluators-active` / `evaluators-list` | Who still has access / everyone with expiry. |
 
@@ -100,7 +100,7 @@ Measured against Keycloak 26.0.7 and the EstatePro web app's session code (main,
    out when the refresh is refused (`apps/web/src/server/session.ts`). A revoked user
    therefore loses the web app within one access-token lifetime.
 4. **Expiry needs an enforcement run; Keycloak has no account expiry.** Superseded by
-   step 3: `bin/enforce-access.sh` runs every minute and, besides disabling the Keycloak
+   step 3: `bin/enforce-access.sh` runs every 15 s and, besides disabling the Keycloak
    account, suspends the evaluator's EstatePro membership, which the API refuses on the
    very next request. See "Evaluator expiry" below for the layers and the remaining window.
 5. **Immediate cut-off in EstatePro** is a membership change in the EstatePro database:
@@ -183,7 +183,7 @@ with an `ALERT` line. Seed identities can never use the web app (step 2).
 
 ### Evaluator expiry
 
-`bin/enforce-access.sh`, every minute (timer in step 7) and after each reset: disables
+`bin/enforce-access.sh`, every 15 s (`deploy/systemd/estatepro-demo-access.timer`) and after each reset: disables
 expired evaluators in Keycloak, ends their sessions, then makes EstatePro's evaluator
 memberships exactly Keycloak's allowed list. If Keycloak cannot be read it changes nothing
 and fails (alert). Layers, so expiry does not rest on one job:
@@ -408,17 +408,38 @@ Results of the Step 5 run (clean build, 150 container checks, regression suites)
 - The egress proxy's allowed path (ClamAV signature updates) is configured and its policy
   checked, but this environment has no internet, so a real update through it was not
   observed. ClamAV here uses the signatures bundled in its image.
-- nginx has an outside route (it must answer clients). A host firewall restricting the
-  machine's own outbound traffic to the egress proxy's needs is part of the deployment
-  guide (step 8).
+- nginx has an outside route (it must answer clients). Step 7 adds the host firewall
+  (`bin/demo-firewall.sh`): nginx may no longer open outbound connections, the egress proxy
+  only ports 80, 443 and DNS.
 - The web image is large (about 1.7 GB) because the application's web package declares its
   test tooling as dependencies; the demo does not change the application to slim it.
 - One Keycloak and one PostgreSQL serve both demo companies (isolation is EstatePro's own,
   tested in steps 3 to 5); no high availability, by design for a demo.
-- Still open, not resolved by this step: exact-time evaluator expiry (step 2); automated CI
+- Still open, not resolved by this step: exact-time evaluator expiry (step 2; step 7 bounds it
+  at about 15–25 s with a 15 s timer, measured 18 s); automated CI
   security testing (the suites run locally, not in CI). Real file storage and upload
   verification is now covered on the container stack (SeaweedFS behind nginx, ClamAV via
   the worker, EICAR detection); it must be repeated on the deployed machine.
+
+## Operations: verification, resets, edge and kill switch, firewall (steps 6 to 8)
+
+| File | Purpose |
+|---|---|
+| `bin/demo-verify.sh smoke\|full` | Checks the running demo on its machine: services and release, outbound guard and nothing delivered, no internet from the application containers, egress refusals, nginx routing and blocked Keycloak paths (from the demo network and from outside), the certificate actually served (trust, names, days left), the issuer, roster and company states, dataset present, no infected or unscanned documents, only reserved example e-mail domains, seed identities disabled. `full` adds the API checks in a reset window (evaluator read-only and isolation, uploads through the public storage name, EICAR detection); it writes test documents, so the nightly reset runs it before restoring |
+| `bin/demo-edge.sh status\|offline\|online\|kill` | Switches nginx's access list (online: the allowed networks; offline: only the demo's own containers) without dropping connections. `online` runs the smoke verification first and refuses on failure. `kill`: offline, every evaluator disabled, every Keycloak session ended (about 8 s) |
+| `bin/demo-reset.sh nightly\|restore\|snapshot\|list` | `nightly`: empty database and storage, migrations, roster, fictional data through the API with today's dates, golden snapshot, full verification, restore of the snapshot, smoke verification, edge online (about 5 min). A failed rebuild falls back to the previous snapshot (exit 75); if that fails too the demo stays offline (exit 1). `restore`: back to the golden snapshot after a guided session (about 50 s). Snapshots: a database copy inside PostgreSQL (`CREATE DATABASE ... TEMPLATE`) plus a checksummed tar of the storage volume; three kept; a snapshot for another release is refused. Keycloak is not restored (accounts and authenticators stay); all sessions are ended and evaluator memberships re-applied from Keycloak |
+| `bin/demo-firewall.sh apply\|remove\|status` | Host firewall in Docker's `DOCKER-USER` chain for the two networks with a route out (fixed subnets `EDGE_SUBNET`, `EGRESS_SUBNET`) |
+| `bin/demo-cert.sh issue\|renew\|install` | Let's Encrypt certificate for the three names through nginx's port 80 (challenge files and redirect only); rehearsed against a local Pebble ACME server |
+| `deploy/systemd/` | Firewall at boot; evaluator access every 15 s; nightly reset 03:17; daily certificate renewal; alert unit on failure |
+| `docs/DEPLOYMENT.md` | Deployment and handover: decisions needed, hosting and costs, DNS, machine set-up, first start, preview access, runbook, upgrades, open items |
+
+nginx now looks up its upstreams at request time (Docker DNS), so it keeps working when a
+container comes back with another address and can be reloaded while the application is
+stopped. Keycloak's account console (`/realms/estatepro-demo/account`) is not served: password
+and authenticator changes happen only as required actions at sign-in, so a shared demo
+persona's credentials cannot be changed by whoever signs in with them.
+
+Results: `docs/STEP6-8-TEST-RESULTS.md`.
 
 ## Tests
 
@@ -455,4 +476,9 @@ Results of the Step 5 run (clean build, 150 container checks, regression suites)
   invitations, browser sign-ins with MFA through nginx (`tests/web-signin.cjs`), portals,
   then `tests/container-checks.mjs` inside the stack (evaluator read-only, company
   isolation, uploads to real storage, EICAR detection); nothing delivered or paid; recovery
-  (crash restart, stop and start, seeding again, closing and reopening the edge).
+  (crash restart, stop and start, seeding again, closing and reopening the edge). Steps 6
+  and 7: nightly rebuild, snapshot, restore, fallback (exit 75), double failure staying
+  offline (exit 1), checksum, lock and retention (M); smoke and full verification and a
+  wrong certificate (J); edge offline/online, failing closed, kill switch (K); a real
+  evaluator's browser session refused after expiry (L); the host firewall (N). About 46
+  minutes.

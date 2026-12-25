@@ -1,0 +1,12 @@
+# Let's Encrypt renewal for the three demo names (bin/demo-cert.sh renew).
+[Unit]
+Description=EstatePro demo: TLS certificate renewal
+After=docker.service
+Requires=docker.service
+OnFailure=estatepro-demo-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/estatepro-demo
+ExecStart=/opt/estatepro-demo/bin/demo-cert.sh renew
+TimeoutStartSec=10min

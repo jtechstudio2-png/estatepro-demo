@@ -1,0 +1,15 @@
+# Evaluator access enforcement (bin/enforce-access.sh): disables evaluators whose access has
+# ended, ends their sessions and suspends their EstatePro memberships. Skipped while a reset
+# holds the lock (the reset runs it itself when it finishes).
+[Unit]
+Description=EstatePro demo: evaluator access enforcement
+After=docker.service
+Requires=docker.service
+OnFailure=estatepro-demo-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/estatepro-demo
+# demo-env.sh points the scripts at this machine's stack (Compose project, build/ secrets).
+ExecStart=/bin/bash -c '. /opt/estatepro-demo/bin/demo-env.sh && exec /usr/bin/flock -E 0 -n /opt/estatepro-demo/build/reset.lock /opt/estatepro-demo/bin/enforce-access.sh'
+TimeoutStartSec=120

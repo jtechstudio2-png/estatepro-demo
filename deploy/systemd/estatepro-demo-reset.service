@@ -1,0 +1,13 @@
+# Nightly demo reset (bin/demo-reset.sh nightly). Exit 75 means it fell back to the previous
+# golden snapshot: the demo is online, but the operator must investigate (alert).
+[Unit]
+Description=EstatePro demo: nightly reset
+After=docker.service estatepro-demo-firewall.service
+Requires=docker.service
+OnFailure=estatepro-demo-alert@%n.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/estatepro-demo
+ExecStart=/opt/estatepro-demo/bin/demo-reset.sh nightly
+TimeoutStartSec=45min

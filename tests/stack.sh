@@ -103,8 +103,8 @@ curl -sf "$API_URL/health" >/dev/null || { echo "API did not start:"; tail -20 "
 echo "API: $API_URL"
 
 # clamd answers only once its signature database is loaded (about a minute).
-for _ in $(seq 120); do printf 'zPING\0' | nc -q1 127.0.0.1 "$AV_PORT" 2>/dev/null | grep -q PONG && break; sleep 3; done
-printf 'zPING\0' | nc -q1 127.0.0.1 "$AV_PORT" | grep -q PONG || { echo "ClamAV did not answer"; docker logs --tail 20 "$AV_CONTAINER"; exit 1; }
+for _ in $(seq 120); do grep -q PONG <<< "$(printf 'zPING\0' | nc -q1 127.0.0.1 "$AV_PORT" 2>/dev/null)" && break; sleep 3; done
+grep -q PONG <<< "$(printf 'zPING\0' | nc -q1 127.0.0.1 "$AV_PORT")" || { echo "ClamAV did not answer"; docker logs --tail 20 "$AV_CONTAINER"; exit 1; }
 ( cd "$APP_DIR/apps/api" && exec node dist/worker/main.js > "$DIR/worker.log" 2>&1 ) &
 echo $! >> "$DIR/pids"
 sleep 2; kill -0 "$(tail -1 "$DIR/pids")" || { echo "worker did not start:"; tail -20 "$DIR/worker.log"; exit 1; }

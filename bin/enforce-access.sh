@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Evaluator access enforcement, run every minute (step 7 installs the timer) and after each
+# Evaluator access enforcement, run every 15 s (deploy/systemd/estatepro-demo-access.timer) and after each
 # reset:
 # 1. Keycloak: disable evaluators whose access has ended and end their sessions.
 # 2. EstatePro: evaluator memberships = exactly the evaluators Keycloak still allows; any

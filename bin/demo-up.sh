@@ -23,10 +23,13 @@ bash "$ROOT/identity/configure-realm.sh" >/dev/null
 bash "$ROOT/identity/manage-users.sh" ensure | tail -1
 
 step "3. storage bucket"
-for _ in $(seq 30); do
-  echo "s3.bucket.create -name estatepro-demo-media" | $COMPOSE exec -T seaweedfs weed shell >/dev/null 2>&1 && break; sleep 2
+created=no
+for _ in $(seq 40); do   # weed shell exits 0 even when the master is not ready yet: check the listing
+  echo "s3.bucket.create -name estatepro-demo-media" | $COMPOSE exec -T seaweedfs weed shell >/dev/null 2>&1 || true
+  grep -q estatepro-demo-media <<< "$(echo "s3.bucket.list" | $COMPOSE exec -T seaweedfs weed shell 2>/dev/null)" && { created=yes; break; }
+  sleep 3
 done
-echo "s3.bucket.list" | $COMPOSE exec -T seaweedfs weed shell 2>/dev/null | grep -q estatepro-demo-media || { echo "bucket not created" >&2; exit 1; }
+[ "$created" = yes ] || { echo "bucket not created" >&2; exit 1; }
 
 step "4. companies, roles, roster"
 bash "$ROOT/sql/bootstrap.sh" apply | tail -2

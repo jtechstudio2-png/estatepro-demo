@@ -98,6 +98,11 @@ let stepUp = false;
   await page.waitForLoadState('networkidle').catch(() => {});
   const text = (await page.locator('main').first().innerText().catch(() => page.locator('body').innerText())).replace(/\s+/g, ' ').slice(0, 600);
   const cookies = (await page.context().cookies()).map((c) => ({ name: c.name, httpOnly: c.httpOnly, secure: c.secure, sameSite: c.sameSite }));
+  // COOKIE_FILE: keep the web session cookie (mode 600) for follow-up requests by the test.
+  if (process.env.COOKIE_FILE) {
+    const jar = (await page.context().cookies()).filter((c) => c.name.startsWith('__Host-')).map((c) => `${c.name}=${c.value}`).join('; ');
+    fs.writeFileSync(process.env.COOKIE_FILE, jar, { mode: 0o600 });
+  }
   console.log(JSON.stringify({ outcome: 'signed_in', url: page.url(), status: res.status(), text, cookies, stepUp }));
   await browser.close();
 })().catch((error) => { console.log(JSON.stringify({ outcome: 'error', message: String(error).slice(0, 400) })); process.exit(1); });

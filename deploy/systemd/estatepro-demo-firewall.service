@@ -1,0 +1,16 @@
+# Host firewall for the demo networks that have a route out (bin/demo-firewall.sh).
+# Installed by docs/DEPLOYMENT.md; the demo checkout lives in /opt/estatepro-demo.
+[Unit]
+Description=EstatePro demo: host firewall (DOCKER-USER)
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/estatepro-demo/bin/demo-firewall.sh apply
+ExecStop=/opt/estatepro-demo/bin/demo-firewall.sh remove
+
+[Install]
+WantedBy=multi-user.target docker.service

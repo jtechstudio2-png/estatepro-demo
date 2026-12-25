@@ -1,7 +1,7 @@
 -- Makes the evaluator memberships of the evaluator copy exactly the list given (temp table
 -- evaluators(email, name), from Keycloak's evaluators-active): listed people get an active
 -- demo_evaluator membership at the head office; every other demo_evaluator membership that
--- is not a roster identity is suspended. Run every minute by bin/enforce-access.sh and
+-- is not a roster identity is suspended. Run every 15 s by bin/enforce-access.sh and
 -- after every reset. Idempotent.
 CREATE TEMP TABLE sync_changes (what text) ON COMMIT DROP;
 CREATE TEMP TABLE ev_company ON COMMIT DROP AS
