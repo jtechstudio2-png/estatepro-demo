@@ -16,7 +16,7 @@ from an approved, merged release; only configuration differs.
 | 2 | Identity script (demo accounts, seed accounts, evaluators) | Tested (`tests/test-identity.sh`) |
 | 3 | Company bootstrap, memberships, role isolation | Tested (`tests/test-tenancy.sh`) |
 | 4 | Fictional data seed through the EstatePro API, portal invitations | Tested (`tests/test-seed.sh`) |
-| 5 | Docker images, Compose, nginx, egress proxy | To do |
+| 5 | Docker images, Compose, nginx, egress proxy, network isolation | Tested (`tests/test-containers.sh`) |
 | 6 | Verification script (acceptance checks) | To do |
 | 7 | Nightly reset job with rollback | To do |
 | 8 | Deployment guide (steps, DNS records, secrets) | To do |
@@ -298,11 +298,127 @@ statements and is not used.
 - The landlord's cost approval stays pending; deciding it needs the landlord's MFA sign-in.
 - The seeder client's OTP step is disabled by design (above). Seeder tokens can never
   satisfy EstatePro's second-factor checks.
-- No egress firewall yet (step 5).
+- Egress restrictions: added in step 5 (below).
 - Still open, not resolved by this step: exact-time evaluator expiry (above); automated CI
   security testing (the suites run locally, not in CI); real file-storage and upload
   verification on the deployed storage. The tests use local SeaweedFS and ClamAV, which
   proves the upload and scanning path locally only.
+
+## Container stack (step 5)
+
+All of the demo on one machine (plan §11), from **unmodified** application images built from
+a committed application checkout. The demo repository adds only configuration, a start-up
+check and operator scripts.
+
+| File | Purpose |
+|---|---|
+| `deploy/app.Dockerfile` | Builds the API/worker, web and migration images from the application checkout as it is (`pnpm install --frozen-lockfile`, the packages' own build scripts, `pnpm deploy --prod`). The release commit is a build argument and is written into each image. |
+| `deploy/entrypoint.sh` | Loads Docker secrets into the process environment, then (API and worker) runs `bin/outbound-guard.sh` on the exact settings the process will use: on any finding the container exits with 78 and never starts. |
+| `deploy/postgres/migrate.sh` | One-shot: creates the demo and Keycloak databases and roles, applies the application's SQL migrations in order, records each with its SHA-256 and release in `demo_ops.applied_migrations`, refuses a changed migration, sets the four application role passwords from secrets. |
+| `deploy/compose.yaml` | Services, networks, secrets, hardening, health checks, start order. |
+| `deploy/nginx/` | TLS edge: three public names, access list, rate limits, security headers, Keycloak admin blocked. |
+| `deploy/squid/squid.conf` | The egress proxy: the malware scanner's signature host only. |
+| `deploy/clamav/freshclam.conf` | Signature updates through the egress proxy only. |
+| `bin/demo-build.sh` | Builds and tags the three images (`estatepro-demo/<target>:<commit>` and `:current`). Refuses an application checkout with uncommitted changes. |
+| `bin/demo-init.sh` | Writes `build/` (gitignored, mode 700): random secrets, account passwords, the TLS files, the nginx access list, the egress proxy configuration and `build/compose.env`. Keeps existing secrets. |
+| `bin/demo-up.sh` | Starts the stack in order and stops at the first failure: database, migrations, Keycloak, storage, scanner, egress proxy; realm configuration and accounts; storage bucket; companies and roster; then API and worker (each guarded), web and nginx. |
+| `bin/demo-env.sh` | Operator environment (source it): every operator task runs inside the stack. |
+
+### Running it
+
+```
+bin/demo-build.sh [APP_DIR]          # a clean, committed checkout (default ../estatepro-master-development)
+DEMO_HOST=demo.example.com ID_HOST=id.example.com FILES_HOST=files.example.com \
+  DEMO_ALLOW_CIDRS="203.0.113.0/24" TLS_MODE=provided BIND_ADDRESS=0.0.0.0 bin/demo-init.sh
+bin/demo-up.sh
+. bin/demo-env.sh && bin/seed-demo.sh --compose       # fictional data, inside the reset window
+```
+
+`DEMO_ALLOW_CIDRS` is required: the client networks nginx lets in (everyone else gets 403).
+`any` opens the demo to every address and must only be used with the product owner's
+explicit approval of a public demo. `BIND_ADDRESS` defaults to `127.0.0.1` (this machine
+only). `TLS_MODE=local` (default) creates a local CA and certificate for a private
+rehearsal; browsers do not trust it. The deployment guide (step 8) covers DNS, real
+certificates and the host firewall.
+
+### Networks and egress
+
+| Network | Internal | Members |
+|---|---|---|
+| `edge` | no (published ports) | nginx |
+| `frontend` | yes | nginx, web, API, worker, Keycloak, SeaweedFS, tools |
+| `backend` | yes | PostgreSQL, migrations, web, API, worker, Keycloak, ClamAV, tools |
+| `av_egress` | yes | ClamAV, egress proxy |
+| `egress` | no | egress proxy |
+
+An internal network has no route outside the machine: the application, worker, web app,
+database, Keycloak and storage have **no default route at all**, so no setting, bug or
+dependency can make them send an email, an SMS, a webhook or a payment request. The only
+container with an outside route besides nginx is the egress proxy, which ClamAV alone can
+reach, and which allows `database.clamav.net` on port 443 and refuses everything else
+(including mail ports), logging each refusal. The outbound guard (step 4) still runs at
+every API and worker start, so a release that adds a network client or a setting that names
+an outside service stops the demo before it serves anything.
+
+Inside the stack the three public names resolve to nginx (network aliases), so the web app,
+API and worker reach Keycloak and storage under the same names and certificates as
+browsers, and pre-signed upload URLs are the public storage name. The API verifies tokens
+with the realm's keys fetched from Keycloak directly over the internal network; the issuer
+it requires is the public one.
+
+### nginx (the only published service)
+
+- Three names only (`DEMO_HOST`, `ID_HOST`, `FILES_HOST`); any other name is refused at the
+  TLS handshake. TLS 1.2 and 1.3. HTTP redirects to HTTPS. HSTS, `X-Robots-Tag: noindex`,
+  no version in the `Server` header; the web app adds its own CSP and security headers.
+- Keycloak: only the demo realm's pages and their resources. The admin console, the admin
+  API, the master realm, health and metrics are not served (404). The token endpoint
+  answers only the demo's own network (the web app's server-side code exchange).
+- The application API has no public name: browsers talk to the web app, which calls the
+  API on the internal network.
+- Storage: proxied with the Host header unchanged (signatures cover it); unsigned requests
+  are refused by SeaweedFS.
+- Rate limits per client address (plan §10): sign-in pages 10 per minute (burst 20),
+  everything else 300 per minute; 50 connections per address; request bodies 1 MB (30 MB
+  on storage, for uploads).
+- Access list from `DEMO_ALLOW_CIDRS`; the demo's own containers always pass.
+
+### Container hardening and secrets
+
+- Every service: all Linux capabilities dropped (only the few that PostgreSQL, ClamAV,
+  Squid and nginx need to switch to their unprivileged users are added back),
+  `no-new-privileges`, never privileged, memory and process limits, log rotation, restart
+  unless stopped.
+- API, worker, web, nginx and migrations: read-only root file system; the application
+  files are owned by root and the processes run as `node` (uid 1000) or `postgres`.
+  Writable: small tmpfs only. The web app's SWC native addon unpacks itself into
+  `~/.cache` at every start, so that one tmpfs allows execution.
+- Secrets are Docker secrets (files under `/run/secrets`), never environment variables in
+  the Compose configuration, never in images, never in git. Each service gets only its own:
+  the API holds its three database URLs and the storage keys; the web app only its own
+  database URL and session key; the database superuser password only reaches PostgreSQL and
+  the migration job.
+- No database, Keycloak, API, storage or scanner port is published on the machine.
+
+Results of the Step 5 run (clean build, 150 container checks, regression suites):
+`docs/STEP5-TEST-RESULTS.md`.
+
+### Limitations (step 5)
+
+- The egress proxy's allowed path (ClamAV signature updates) is configured and its policy
+  checked, but this environment has no internet, so a real update through it was not
+  observed. ClamAV here uses the signatures bundled in its image.
+- nginx has an outside route (it must answer clients). A host firewall restricting the
+  machine's own outbound traffic to the egress proxy's needs is part of the deployment
+  guide (step 8).
+- The web image is large (about 1.7 GB) because the application's web package declares its
+  test tooling as dependencies; the demo does not change the application to slim it.
+- One Keycloak and one PostgreSQL serve both demo companies (isolation is EstatePro's own,
+  tested in steps 3 to 5); no high availability, by design for a demo.
+- Still open, not resolved by this step: exact-time evaluator expiry (step 2); automated CI
+  security testing (the suites run locally, not in CI). Real file storage and upload
+  verification is now covered on the container stack (SeaweedFS behind nginx, ClamAV via
+  the worker, EICAR detection); it must be repeated on the deployed machine.
 
 ## Tests
 
@@ -330,3 +446,13 @@ statements and is not used.
   relationships, business rules, tenant and landlord isolation, invitation removal,
   withdrawal, expiry, wrong person, reuse, outbound and financial checks; seed and evaluator
   restrictions inside a window; nothing open after it.
+- `tests/test-containers.sh` (Docker, Playwright; needs the images from
+  `bin/demo-build.sh`): a throwaway Compose stack beside any other. Start-up from nothing;
+  hardening and secrets; network isolation and egress (no default routes, outside
+  connections fail, egress proxy refusals including mail ports); the nginx edge (names,
+  TLS, Keycloak admin blocked, token endpoint, rate limit, headers, body limit); the guard
+  refusing unsafe settings at start-up; the workflow: seeding through the API, captured
+  invitations, browser sign-ins with MFA through nginx (`tests/web-signin.cjs`), portals,
+  then `tests/container-checks.mjs` inside the stack (evaluator read-only, company
+  isolation, uploads to real storage, EICAR detection); nothing delivered or paid; recovery
+  (crash restart, stop and start, seeding again, closing and reopening the edge).

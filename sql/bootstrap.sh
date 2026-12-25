@@ -25,7 +25,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 ROSTER="${ROSTER:-$ROOT/identity/accounts.tsv}"
 COMPOSE="docker compose -f $ROOT/deploy/compose.yaml --env-file $ROOT/build/compose.env"
 DEMO_PSQL="${DEMO_PSQL:-$COMPOSE exec -T postgres psql -U postgres -d ${DEMO_DB:-estatepro_demo}}"
-PROVISION_CMD="${PROVISION_CMD:-$COMPOSE run --rm -T api-seed node dist/cli/provision-company.js}"
+PROVISION_CMD="${PROVISION_CMD:-$COMPOSE run --rm -T tools node dist/cli/provision-company.js}"
 GUIDED_SLUG=harbourline-demo
 EVALUATOR_SLUG=harbourline-demo-evaluator
 DATA_REGION="${DEMO_DATA_REGION:-demo}"
@@ -91,7 +91,7 @@ cmd="${1:-}"; shift || true
 case "$cmd" in
   apply)
     bash "$ROOT/identity/manage-users.sh" validate >/dev/null
-    psql_run -1 -f "$HERE/platform-staff.sql"
+    psql_run -1 -f - < "$HERE/platform-staff.sql"   # stdin: psql may run in a container
     provision "$GUIDED_SLUG" "Harbourline Demo Properties Ltd"
     provision "$EVALUATOR_SLUG" "Harbourline Demo Properties Ltd (evaluator copy)"
     { preamble; cat "$HERE/apply.sql"; } | psql_run -1 -f -

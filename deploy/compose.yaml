@@ -1,0 +1,325 @@
+# EstatePro demo: every service on one machine (plan §11), from the unmodified application
+# images built by bin/demo-build.sh. Settings: build/compose.env (bin/demo-init.sh);
+# secrets: build/secrets (never committed).
+#
+# Networks (plan §8, DM-D7):
+#   edge       nginx only; the only published ports (HTTP/HTTPS, bound to BIND_ADDRESS)
+#   frontend   internal: nginx, web, api, worker, keycloak, seaweedfs, tools
+#   backend    internal: postgres, migrate, web, api, worker, keycloak, clamav, tools
+#   av_egress  internal: clamav and the egress proxy
+#   egress     the egress proxy only; it allows the ClamAV signature servers and nothing else
+# Every service has a memory and process limit, so one service cannot exhaust the machine.
+# "internal" networks have no route outside the machine: the application, the database,
+# Keycloak and storage cannot open any outside connection, whatever their settings say.
+name: ${COMPOSE_PROJECT_NAME:-estatepro-demo}
+
+x-hardening: &hardening
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  restart: unless-stopped
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "5"}}
+
+x-app-env: &app-env
+  NODE_ENV: production
+  LOG_LEVEL: info
+  PORT: "3000"
+  TRUST_PROXY_HOPS: "0"
+  OIDC_ISSUER: https://${ID_HOST}${PORT_SUFFIX}/realms/estatepro-demo
+  OIDC_AUDIENCE: estatepro-api-demo
+  OIDC_PROVIDER: estatepro-demo-keycloak
+  OIDC_JWKS_URL: http://keycloak:8080/realms/estatepro-demo/protocol/openid-connect/certs
+  KEY_PROVIDER: none
+  GEOCODER_PROVIDER: none
+  STORAGE_ENDPOINT: https://${FILES_HOST}${PORT_SUFFIX}
+  STORAGE_REGION: us-east-1
+  STORAGE_BUCKET: estatepro-demo-media
+  STORAGE_FORCE_PATH_STYLE: "true"
+  CLAMAV_HOST: clamav
+  CLAMAV_PORT: "3310"
+  NODE_EXTRA_CA_CERTS: /etc/demo-tls/ca.crt
+  DEMO_INTERNAL_HOSTS: postgres keycloak clamav ${FILES_HOST}
+
+x-app-secrets: &app-secrets
+  - {source: app_database_url, target: DATABASE_URL}
+  - {source: auth_database_url, target: AUTH_DATABASE_URL}
+  - {source: platform_database_url, target: PLATFORM_DATABASE_URL}
+  - {source: storage_access_key_id, target: STORAGE_ACCESS_KEY_ID}
+  - {source: storage_secret_access_key, target: STORAGE_SECRET_ACCESS_KEY}
+
+services:
+  postgres:
+    <<: *hardening
+    mem_limit: 1g
+    pids_limit: 512
+    image: postgis/postgis:16-3.4
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/POSTGRES_PASSWORD
+    secrets: [{source: postgres_password, target: POSTGRES_PASSWORD}]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [backend]
+    shm_size: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    image: estatepro-demo/migrate:${RELEASE}
+    mem_limit: 256m
+    pids_limit: 512
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    restart: "no"
+    depends_on: {postgres: {condition: service_healthy}}
+    secrets:
+      - {source: postgres_password, target: POSTGRES_PASSWORD}
+      - {source: app_db_password, target: APP_DB_PASSWORD}
+      - {source: auth_db_password, target: AUTH_DB_PASSWORD}
+      - {source: platform_db_password, target: PLATFORM_DB_PASSWORD}
+      - {source: web_db_password, target: WEB_DB_PASSWORD}
+      - {source: keycloak_db_password, target: KEYCLOAK_DB_PASSWORD}
+    networks: [backend]
+
+  keycloak:
+    <<: *hardening
+    mem_limit: 1536m
+    pids_limit: 512
+    image: keycloak/keycloak:26.0.7
+    depends_on: {migrate: {condition: service_completed_successfully}}
+    entrypoint: ["/bin/bash", "-c"]
+    # Secrets are read from files at start (Keycloak takes its settings from the environment).
+    command:
+      - >-
+        export KC_DB_PASSWORD="$$(cat /run/secrets/KEYCLOAK_DB_PASSWORD)"
+        KC_BOOTSTRAP_ADMIN_PASSWORD="$$(cat /run/secrets/KEYCLOAK_ADMIN_PASSWORD)"
+        SEEDER_CLIENT_SECRET="$$(cat /run/secrets/SEEDER_CLIENT_SECRET)";
+        exec /opt/keycloak/bin/kc.sh start --import-realm
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_HOSTNAME: https://${ID_HOST}${PORT_SUFFIX}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTP_ENABLED: "true"
+      KC_PROXY_HEADERS: xforwarded
+      KC_HEALTH_ENABLED: "true"
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      DEMO_DOMAIN: ${DEMO_HOST}${PORT_SUFFIX}
+    secrets:
+      - {source: keycloak_db_password, target: KEYCLOAK_DB_PASSWORD}
+      - {source: keycloak_admin_password, target: KEYCLOAK_ADMIN_PASSWORD}
+      - {source: seeder_client_secret, target: SEEDER_CLIENT_SECRET}
+    volumes:
+      - ../identity/keycloak/realm-estatepro-demo.json:/opt/keycloak/data/import/realm.json:ro
+    networks: [frontend, backend]
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+
+  seaweedfs:
+    <<: *hardening
+    mem_limit: 512m
+    pids_limit: 512
+    image: chrislusf/seaweedfs:3.80
+    command: ["server", "-s3", "-s3.port=8333", "-s3.config=/run/secrets/s3_config", "-dir=/data", "-master.volumeSizeLimitMB=256", "-ip.bind=0.0.0.0"]
+    secrets: [{source: s3_config, target: s3_config}]
+    volumes: [s3data:/data]
+    networks: [frontend]
+
+  clamav:
+    <<: *hardening
+    mem_limit: 3g
+    pids_limit: 512
+    image: clamav/clamav:1.4
+    cap_add: [CHOWN, SETGID, SETUID, DAC_OVERRIDE]
+    volumes:
+      - ./clamav/freshclam.conf:/etc/clamav/freshclam.conf:ro
+      - clamdb:/var/lib/clamav
+    networks: [backend, av_egress]
+    healthcheck:
+      test: ["CMD-SHELL", "clamdscan --ping 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 120s
+
+  egress:
+    <<: *hardening
+    mem_limit: 256m
+    pids_limit: 512
+    image: ubuntu/squid:6.6-24.04_beta
+    cap_add: [CHOWN, SETGID, SETUID, DAC_OVERRIDE]
+    volumes:
+      - ${BUILD_DIR}/squid.conf:/etc/squid/squid.conf:ro
+    # Squid's unprivileged user (proxy, uid 13) writes its pid, spool and logs here.
+    tmpfs: ["/run/squid:uid=13,gid=13,mode=0750", "/var/spool/squid:uid=13,gid=13,mode=0750", "/var/log/squid:uid=13,gid=13,mode=0750"]
+    networks: [av_egress, egress]
+
+  api:
+    <<: *hardening
+    mem_limit: 768m
+    pids_limit: 512
+    image: estatepro-demo/api:${RELEASE}
+    read_only: true
+    tmpfs: [/tmp]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      keycloak: {condition: service_healthy}
+    environment:
+      <<: *app-env
+      DEMO_OUTBOUND_GUARD: "1"
+    secrets: *app-secrets
+    volumes: ["${BUILD_DIR}/tls/ca.crt:/etc/demo-tls/ca.crt:ro"]
+    networks: [frontend, backend]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  worker:
+    <<: *hardening
+    mem_limit: 768m
+    pids_limit: 512
+    image: estatepro-demo/api:${RELEASE}
+    read_only: true
+    tmpfs: [/tmp]
+    command: ["node", "dist/worker/main.js"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      clamav: {condition: service_healthy}
+    environment:
+      <<: *app-env
+      DEMO_OUTBOUND_GUARD: "1"
+    secrets: *app-secrets
+    volumes: ["${BUILD_DIR}/tls/ca.crt:/etc/demo-tls/ca.crt:ro"]
+    networks: [frontend, backend]
+
+  web:
+    <<: *hardening
+    mem_limit: 1g
+    pids_limit: 512
+    image: estatepro-demo/web:${RELEASE}
+    read_only: true
+    # The SWC native addon (used to load next.config.mjs) unpacks itself and takes a lock in
+    # ~/.cache at every start: a small executable tmpfs for it alone.
+    tmpfs: [/tmp, /app/.next/cache, "/home/node/.cache:exec,uid=1000,gid=1000,mode=0700,size=128m"]
+    depends_on: {api: {condition: service_healthy}}
+    environment:
+      NODE_ENV: production
+      WEB_ORIGIN: https://${DEMO_HOST}${PORT_SUFFIX}
+      API_BASE_URL: http://api:3000
+      OIDC_ISSUER: https://${ID_HOST}${PORT_SUFFIX}/realms/estatepro-demo
+      OIDC_CLIENT_ID: estatepro-web
+      MEDIA_ORIGIN: https://${FILES_HOST}${PORT_SUFFIX}
+      NODE_EXTRA_CA_CERTS: /etc/demo-tls/ca.crt
+    secrets:
+      - {source: web_database_url, target: WEB_DATABASE_URL}
+      - {source: web_session_key, target: WEB_SESSION_KEY}
+    volumes: ["${BUILD_DIR}/tls/ca.crt:/etc/demo-tls/ca.crt:ro"]
+    networks: [frontend, backend]
+
+  nginx:
+    <<: *hardening
+    mem_limit: 256m
+    pids_limit: 512
+    image: nginx:1.27-alpine
+    cap_add: [NET_BIND_SERVICE, CHOWN, SETGID, SETUID]
+    read_only: true
+    tmpfs: [/tmp, /etc/nginx/conf.d, /var/cache/nginx]
+    depends_on: [web, keycloak]
+    environment:
+      DEMO_HOST: ${DEMO_HOST}
+      ID_HOST: ${ID_HOST}
+      FILES_HOST: ${FILES_HOST}
+      FRONTEND_SUBNET: ${FRONTEND_SUBNET}
+      HTTPS_PORT: ${HTTPS_PORT}
+      PORT_SUFFIX: ${PORT_SUFFIX}
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/demo.conf.template:/etc/nginx/templates/demo.conf.template:ro
+      - ${BUILD_DIR}/nginx-access.conf:/etc/nginx/demo-access.conf:ro
+      - ${BUILD_DIR}/tls/server.crt:/etc/nginx/tls/server.crt:ro
+      - ${BUILD_DIR}/tls/server.key:/etc/nginx/tls/server.key:ro
+    ports:
+      - "${BIND_ADDRESS}:${HTTP_PORT}:80"
+      - "${BIND_ADDRESS}:${HTTPS_PORT}:${HTTPS_PORT}"
+    networks:
+      edge: {}
+      frontend:
+        # Inside the demo, the public names resolve to nginx, so the web app, API and worker
+        # reach Keycloak and storage under the same names (and certificates) as browsers.
+        aliases: ["${DEMO_HOST}", "${ID_HOST}", "${FILES_HOST}"]
+
+  # Operator tasks only (bin/demo-seed.sh, bootstrap): never started by "up".
+  tools:
+    image: estatepro-demo/api:${RELEASE}
+    mem_limit: 768m
+    pids_limit: 512
+    profiles: [tools]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp]
+    working_dir: /app
+    environment:
+      NODE_ENV: production
+      API_URL: http://api:3000
+      KC_URL: http://keycloak:8080
+      SECRETS_DIR: /run/demo-accounts
+      CAPTURE_DIR: /var/demo-capture
+      API_DIST: /app/dist
+      DEMO_PUBLIC_URL: https://${DEMO_HOST}${PORT_SUFFIX}
+      FILES_HOST: ${FILES_HOST}
+      NODE_EXTRA_CA_CERTS: /etc/demo-tls/ca.crt
+    secrets:
+      - {source: app_database_url, target: DATABASE_URL}
+      - {source: platform_database_url, target: PLATFORM_DATABASE_URL}
+      - {source: seeder_client_secret, target: SEEDER_SECRET}
+    volumes:
+      - ${DEMO_ROOT}:${DEMO_ROOT}:ro
+      - ${BUILD_DIR}/secrets/accounts:/run/demo-accounts:ro
+      - ${BUILD_DIR}/capture:/var/demo-capture
+      - ${BUILD_DIR}/tls/ca.crt:/etc/demo-tls/ca.crt:ro
+    networks: [frontend, backend]
+
+networks:
+  edge: {}
+  frontend:
+    internal: true
+    ipam: {config: [{subnet: "${FRONTEND_SUBNET}"}]}
+  backend:
+    internal: true
+  av_egress:
+    internal: true
+    ipam: {config: [{subnet: "${AV_EGRESS_SUBNET}"}]}
+  egress: {}
+
+volumes:
+  pgdata: {}
+  s3data: {}
+  clamdb: {}
+
+secrets:
+  postgres_password: {file: "${BUILD_DIR}/secrets/postgres_password"}
+  app_db_password: {file: "${BUILD_DIR}/secrets/app_db_password"}
+  auth_db_password: {file: "${BUILD_DIR}/secrets/auth_db_password"}
+  platform_db_password: {file: "${BUILD_DIR}/secrets/platform_db_password"}
+  web_db_password: {file: "${BUILD_DIR}/secrets/web_db_password"}
+  keycloak_db_password: {file: "${BUILD_DIR}/secrets/keycloak_db_password"}
+  keycloak_admin_password: {file: "${BUILD_DIR}/secrets/keycloak_admin_password"}
+  seeder_client_secret: {file: "${BUILD_DIR}/secrets/seeder_client_secret"}
+  app_database_url: {file: "${BUILD_DIR}/secrets/app_database_url"}
+  auth_database_url: {file: "${BUILD_DIR}/secrets/auth_database_url"}
+  platform_database_url: {file: "${BUILD_DIR}/secrets/platform_database_url"}
+  web_database_url: {file: "${BUILD_DIR}/secrets/web_database_url"}
+  web_session_key: {file: "${BUILD_DIR}/secrets/web_session_key"}
+  storage_access_key_id: {file: "${BUILD_DIR}/secrets/storage_access_key_id"}
+  storage_secret_access_key: {file: "${BUILD_DIR}/secrets/storage_secret_access_key"}
+  s3_config: {file: "${BUILD_DIR}/secrets/s3_config.json"}

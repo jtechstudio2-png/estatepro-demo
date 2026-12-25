@@ -13,12 +13,36 @@
 #      Phase 12 message delivery) makes this guard fail until the demo is reviewed again;
 #   4. (with DEMO_PSQL) the demo database has no webhook endpoints, message, notification
 #      or webhook deliveries, payouts or statements, and no outbox event was ever published.
-# Network isolation of the containers themselves is enforced in step 5.
+# Network isolation of the containers is enforced by deploy/compose.yaml (internal networks).
 #   outbound-guard.sh ENV_FILE   the exact settings file the API and worker are started with
 #                                (shell syntax); nothing else from the caller's environment is read
+#   outbound-guard.sh --delivered-only   check 4 alone (DEMO_PSQL required)
 #   API_DIST   application build (default $APP_DIR/apps/api/dist); DEMO_PSQL as for bootstrap.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+delivered_check() { # needs DEMO_PSQL; reports through problem()
+  counts="$($DEMO_PSQL -X -At -v ON_ERROR_STOP=1 -c "
+    SELECT 'webhook_endpoints', count(*) FROM webhook_endpoints UNION ALL
+    SELECT 'webhook_deliveries', count(*) FROM webhook_deliveries UNION ALL
+    SELECT 'message_deliveries', count(*) FROM message_deliveries UNION ALL
+    SELECT 'notifications', count(*) FROM notifications UNION ALL
+    SELECT 'payouts', count(*) FROM payouts UNION ALL
+    SELECT 'statements', count(*) FROM statements UNION ALL
+    SELECT 'published outbox events', count(*) FROM outbox_events WHERE published_at IS NOT NULL")" \
+    || { echo "outbound guard: the database checks could not run" >&2; exit 1; }
+  while IFS='|' read -r what n; do
+    [ "$n" = 0 ] || problem "$what: $n row(s); nothing may be delivered, paid out or published from the demo"
+  done <<< "$counts"
+}
+# --delivered-only: only check 4, for a deployment where checks 1-3 run inside the API and
+# worker containers at start-up (deploy/entrypoint.sh).
+if [ "${1:-}" = --delivered-only ]; then
+  : "${DEMO_PSQL:?DEMO_PSQL must be set}"
+  fail=0; problem() { echo "outbound guard: $*" >&2; fail=1; }
+  delivered_check
+  [ "$fail" = 0 ] || { echo "outbound guard: FAILED (fail closed)" >&2; exit 1; }
+  echo "outbound guard: nothing delivered, paid out or published"; exit 0
+fi
 if [ -z "${OUTBOUND_GUARD_CLEAN:-}" ]; then
   [ -f "${1:-}" ] || { echo "usage: $0 ENV_FILE (the API and worker settings)" >&2; exit 2; }
   APP_DIR="${APP_DIR:-$ROOT/../estatepro-master-development}"
@@ -56,17 +80,13 @@ done < <(env | grep -vE '^(OUTBOUND_GUARD_CLEAN|GUARD_ENV_FILE|API_DIST|DEMO_PSQ
 # 2. Every connection target is internal. An unset STORAGE_ENDPOINT would mean Amazon S3.
 [ -n "${STORAGE_ENDPOINT:-}" ] || problem "STORAGE_ENDPOINT must be set (unset means Amazon S3)"
 [ -n "${CLAMAV_HOST:-}" ] || problem "CLAMAV_HOST must be set"
-hosts="$(python3 - <<'PY'
-import os
-from urllib.parse import urlsplit
-for name in ('DATABASE_URL', 'AUTH_DATABASE_URL', 'PLATFORM_DATABASE_URL', 'OIDC_JWKS_URL', 'STORAGE_ENDPOINT'):
-    value = os.environ.get(name)
-    if value:
-        print(name, urlsplit(value).hostname or '?')
-if os.environ.get('CLAMAV_HOST'):
-    print('CLAMAV_HOST', os.environ['CLAMAV_HOST'])
-PY
-)"
+hosts="$(node -e '
+for (const name of ["DATABASE_URL", "AUTH_DATABASE_URL", "PLATFORM_DATABASE_URL", "OIDC_JWKS_URL", "STORAGE_ENDPOINT"]) {
+  const value = process.env[name];
+  if (value) { let host = "?"; try { host = new URL(value).hostname || "?"; } catch {} console.log(name, host); }
+}
+if (process.env.CLAMAV_HOST) console.log("CLAMAV_HOST", process.env.CLAMAV_HOST);
+')"
 while read -r name host; do
   [ -n "$name" ] || continue
   case " $DEMO_INTERNAL_HOSTS " in *" $host "*) ;; *) problem "$name points to $host, which is not an internal demo host" ;; esac
@@ -85,18 +105,7 @@ grep -qE "(from|require\\() *['\"](nodemailer|twilio|mailgun\\.js|@sendgrid/|@aw
 
 # 4. Nothing was ever delivered from the demo database.
 if [ -n "${DEMO_PSQL:-}" ]; then
-  counts="$($DEMO_PSQL -X -At -v ON_ERROR_STOP=1 -c "
-    SELECT 'webhook_endpoints', count(*) FROM webhook_endpoints UNION ALL
-    SELECT 'webhook_deliveries', count(*) FROM webhook_deliveries UNION ALL
-    SELECT 'message_deliveries', count(*) FROM message_deliveries UNION ALL
-    SELECT 'notifications', count(*) FROM notifications UNION ALL
-    SELECT 'payouts', count(*) FROM payouts UNION ALL
-    SELECT 'statements', count(*) FROM statements UNION ALL
-    SELECT 'published outbox events', count(*) FROM outbox_events WHERE published_at IS NOT NULL")" \
-    || { echo "outbound guard: the database checks could not run" >&2; exit 1; }
-  while IFS='|' read -r what n; do
-    [ "$n" = 0 ] || problem "$what: $n row(s); nothing may be delivered, paid out or published from the demo"
-  done <<< "$counts"
+  delivered_check
 fi
 
 if [ "$fail" != 0 ]; then echo "outbound guard: FAILED (fail closed: do not seed or start the demo)" >&2; exit 1; fi
